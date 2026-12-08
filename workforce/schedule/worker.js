@@ -11,7 +11,7 @@ const ATOMIC_SCHEDULE_SNAPSHOT_CONTRACT = 'crm/atendimento/atomic-schedule/v1'
 const SERVICE_TIME_ZONE = 'America/Sao_Paulo'
 // Read-only GET routes the CRM API may sign with its dedicated key
 // (ESCALA_CRM_API_READ_HMAC_KEY); every other route keeps ESCALA_ACTOR_HMAC_KEY only.
-const CRM_API_READ_PATHS = new Set(['/api/escala/schedule', '/api/escala/schedule/snapshot'])
+const CRM_API_READ_PATHS = new Set(['/api/escala/schedule', '/api/escala/schedule/snapshot', '/api/escala/schedule/contacts'])
 
 function jsonResponse(body, init = {}) {
   return new Response(JSON.stringify(body), {
@@ -518,6 +518,71 @@ function parseSnapshotUnits(value) {
     return { valid: true, units: parsed.map((entry) => atomicScheduleUnit(entry)?.unitSlug).filter(Boolean) }
   } catch {
     return { valid: false, units: [] }
+  }
+}
+
+// Daily report of the doctors (CRM, 08/12/2026): the WhatsApp numbers of one unit's active professionals, read by the
+// crm-api at generation time. Only what the report needs: no e-mail, Instagram, nickname, color or shift. The phone
+// leaves only normalized to E.164 (+55 and 10-11 digits); anything else is null with phoneStatus 'invalid'.
+const SCHEDULE_CONTACTS_CONTRACT = 'crm/escala/unit-contacts/v1'
+const SCHEDULE_INACTIVE_STATUSES = new Set(['inativo', 'inactive', 'desligado', 'off', '0', 'false'])
+
+export function normalizeBrazilMobileE164(value) {
+  const raw = String(value ?? '').trim()
+  if (!raw) return { phone: null, phoneStatus: 'missing' }
+  const digits = raw.replace(/\D+/g, '')
+  let phone = null
+  if (digits.length === 10 || digits.length === 11) phone = `+55${digits}`
+  else if ((digits.length === 12 || digits.length === 13) && digits.startsWith('55')) phone = `+${digits}`
+  return phone && /^\+55\d{10,11}$/.test(phone) ? { phone, phoneStatus: 'ok' } : { phone: null, phoneStatus: 'invalid' }
+}
+
+function scheduleContactRoles(value) {
+  return String(value ?? '').split(/[,;/]/).map((role) => role.trim()).filter(Boolean)
+}
+
+async function handleScheduleContacts(env, actor, unitValue) {
+  const unit = atomicScheduleUnit(unitValue)
+  if (!unit) return { status: 400, body: { ok: false, error: 'INVALID_UNIT' } }
+  const unitAllowed = ensureUnitAllowed(actor, unit.label)
+  if (!unitAllowed.ok) return { status: unitAllowed.status, body: unitAllowed.body }
+  if (!env?.DB || typeof env.DB.prepare !== 'function') {
+    return { status: 503, body: { ok: false, error: 'SCHEDULE_CONTACTS_UNAVAILABLE' } }
+  }
+  const hasWorkforceEmployeeId = await tableHasColumn(env, 'professionals', 'workforce_employee_id')
+  let rows
+  try {
+    rows = (await env.DB.prepare(`
+      select id, name, status, role, phone, ${hasWorkforceEmployeeId ? 'workforce_employee_id' : 'null as workforce_employee_id'}, units_json
+      from professionals
+      order by id asc
+    `).all()).results || []
+  } catch {
+    return { status: 503, body: { ok: false, error: 'SCHEDULE_CONTACTS_UNAVAILABLE' } }
+  }
+  let rosterScopeVerified = true
+  const professionals = []
+  for (const row of rows) {
+    const parsedUnits = parseSnapshotUnits(row.units_json)
+    if (!parsedUnits.valid) {
+      rosterScopeVerified = false
+      continue
+    }
+    if (!parsedUnits.units.includes(unit.unitSlug)) continue
+    if (SCHEDULE_INACTIVE_STATUSES.has(String(row.status ?? '').trim().toLowerCase())) continue
+    const role = String(row.role ?? '').trim()
+    professionals.push({
+      professionalId: String(row.id ?? ''),
+      workforceEmployeeId: String(row.workforce_employee_id ?? '').trim() || null,
+      name: String(row.name ?? '').trim(),
+      role,
+      roles: scheduleContactRoles(role),
+      ...normalizeBrazilMobileE164(row.phone),
+    })
+  }
+  return {
+    status: 200,
+    body: { ok: true, contract: SCHEDULE_CONTACTS_CONTRACT, unitSlug: unit.unitSlug, rosterScopeVerified, professionals },
   }
 }
 
@@ -1624,7 +1689,7 @@ export default {
     const responseHeaders = {
       ...corsHeaders,
       'x-request-id': requestId,
-      ...(path === '/api/escala/schedule/snapshot' ? { 'cache-control': 'no-store' } : {}),
+      ...(path === '/api/escala/schedule/snapshot' || path === '/api/escala/schedule/contacts' ? { 'cache-control': 'no-store' } : {}),
     }
 
     if (request.method === 'OPTIONS') {
@@ -1709,6 +1774,24 @@ export default {
           serviceDate: isValidGregorianServiceDate(serviceDate) ? serviceDate : null,
           status: result.status,
           complete: result.body?.coverage?.complete === true,
+        }))
+        return jsonResponse(result.body, { status: result.status, headers: responseHeaders })
+      }
+
+      if (path === '/api/escala/schedule/contacts') {
+        if (request.method !== 'GET') {
+          return jsonResponse({ ok: false, error: 'METHOD_NOT_ALLOWED' }, { status: 405, headers: responseHeaders })
+        }
+        const result = await handleScheduleContacts(env, actor, url.searchParams.get('unit') || '')
+        // Counts only: never a phone.
+        console.log(JSON.stringify({
+          event: 'escala.schedule.contacts',
+          requestId,
+          actor: actor.id,
+          unit: result.body?.unitSlug || null,
+          status: result.status,
+          total: Array.isArray(result.body?.professionals) ? result.body.professionals.length : 0,
+          withPhone: Array.isArray(result.body?.professionals) ? result.body.professionals.filter((row) => row.phoneStatus === 'ok').length : 0,
         }))
         return jsonResponse(result.body, { status: result.status, headers: responseHeaders })
       }
