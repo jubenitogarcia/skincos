@@ -7,6 +7,8 @@ import {
   verifyInsumosPreviewRestore,
 } from '../services/backup.js';
 import { isAuthorizedDevSeedRequest } from '../lib/devSeed.js';
+import { decryptOnboardingToken, encryptOnboardingPii, normalizePhone } from '../lib/onboardingPii.js';
+import { unifiedTeamEnabled } from '../lib/unifiedTeam.js';
 import { resolveCrmTables } from '../d1Store.js';
 import { hasAuthMailerConfig, sendAccountInviteEmail } from '../smtpMailer.js';
 import { normalizeInviteEmail, normalizeInviteScope, validateInviteDelegation } from '../invitePolicy.js';
@@ -97,11 +99,6 @@ async function reconcilePendingWorkforceOnboarding({ env, onboarding, onboarding
   return { updated, existingEmployeeId, workforceEmployeeId, workforceReconciled, provisioningState };
 }
 
-function unifiedTeamEnabled(env) {
-  const value = String(env?.UNIFIED_TEAM_ENABLED || '').trim().toLowerCase();
-  return ['1', 'true', 'yes', 'on'].includes(value);
-}
-
 function legacyUserRoutesDisabled(env) {
   return unifiedTeamEnabled(env);
 }
@@ -134,13 +131,6 @@ function normalizeCrmUsername(value) {
 function normalizePersonalEmail(value) {
   const email = String(value || '').trim().toLowerCase();
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : '';
-}
-
-function normalizePhone(value) {
-  const digits = String(value || '').replace(/\D/g, '');
-  if (!digits) return '';
-  const e164 = digits.startsWith('55') ? digits : `55${digits}`;
-  return e164.length >= 12 && e164.length <= 13 ? `+${e164}` : '';
 }
 
 function normalizeAllowedUnits(value) {
@@ -606,37 +596,6 @@ async function sha256Hex(input) {
   return Array.from(new Uint8Array(hash))
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
-}
-
-function bytesToB64UrlPii(bytes) {
-  let out = '';
-  for (const byte of bytes) out += String.fromCharCode(byte);
-  return btoa(out).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-}
-
-async function encryptOnboardingPii(env, value) {
-  const secret = String(env?.IDENTITY_PII_KEY || '').trim();
-  if (!secret) throw new Error('IDENTITY_PII_KEY_NOT_CONFIGURED');
-  const rawKey = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(secret));
-  const key = await crypto.subtle.importKey('raw', rawKey, { name: 'AES-GCM' }, false, ['encrypt']);
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(String(value || '')));
-  return `v1.${bytesToB64UrlPii(iv)}.${bytesToB64UrlPii(new Uint8Array(encrypted))}`;
-}
-
-function b64UrlToBytes(value) {
-  const raw = String(value || '').replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(String(value || '').length / 4) * 4, '=');
-  return Uint8Array.from(atob(raw), (char) => char.charCodeAt(0));
-}
-
-async function decryptOnboardingToken(env, value) {
-  const secret = String(env?.IDENTITY_PII_KEY || '').trim();
-  const parts = String(value || '').split('.');
-  if (!secret || parts.length !== 3 || parts[0] !== 'v1') return '';
-  const rawKey = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(secret));
-  const key = await crypto.subtle.importKey('raw', rawKey, { name: 'AES-GCM' }, false, ['decrypt']);
-  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64UrlToBytes(parts[1]) }, key, b64UrlToBytes(parts[2]));
-  return new TextDecoder().decode(plain);
 }
 
 export async function handleAdminRoutes({
