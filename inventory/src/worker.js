@@ -16,6 +16,11 @@ import { handleShareRoutes } from './routes/share.js';
 import { handleCategoriasRoutes } from './routes/categorias.js';
 import { handlePrefsRoutes } from './routes/prefs.js';
 import { handlePontoRoutes } from './routes/ponto.js';
+import {
+    handleTeamUnitContactsRoute,
+    teamUnitContactsRouteActive,
+    teamUnitContactsUnavailableResponse,
+} from './routes/teamContacts.js';
 import { probeIdentityWorkforceContract } from '../../shared/identity-runtime/workforce-onboarding.js';
 import {
     d1ListInsumos,
@@ -1227,7 +1232,15 @@ export default {
             return res;
         };
 
-        if (invalidRequestedUnit) {
+        // identity/team-unit-contacts/v1 is a signed server-to-server read with
+        // no browser surface. While it is enabled, the browser-facing `unidade`
+        // guard and the CORS preflight must not answer for its path, and the
+        // storage, D1 and rate-limit guards answer it in the contract shape,
+        // so every response there stays CORS-free. While disabled, the path is
+        // unknown.
+        const teamUnitContactsActive = teamUnitContactsRouteActive(url, env);
+
+        if (invalidRequestedUnit && !teamUnitContactsActive) {
             return withCORS(
                 JSON.stringify({ success: false, error: 'Unidade inválida', code: 'UNIT_INVALID' }),
                 { status: 400 },
@@ -1262,7 +1275,7 @@ export default {
         };
 
         // Preflight
-        if (request.method === "OPTIONS") {
+        if (request.method === "OPTIONS" && !teamUnitContactsActive) {
             return withCORS(null, { status: 204 }, appOrigin);
         }
 
@@ -1358,6 +1371,9 @@ export default {
 
         // D1-only: reject any non-d1 storage mode explicitly.
         if (!storageOk) {
+            if (teamUnitContactsActive) {
+                return teamUnitContactsUnavailableResponse({ request, requestId, reason: 'STORAGE_NOT_SUPPORTED' });
+            }
             return withCORS(
                 JSON.stringify({ success: false, error: 'STORAGE_NOT_SUPPORTED', code: 'STORAGE_NOT_SUPPORTED' }),
                 { status: 503, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } },
@@ -1367,6 +1383,9 @@ export default {
 
         // D1-only: if DB is not configured, fail fast (no legacy Sheets fallback).
         if (!d1Enabled) {
+            if (teamUnitContactsActive) {
+                return teamUnitContactsUnavailableResponse({ request, requestId, reason: 'DB_NOT_CONFIGURED' });
+            }
             return withCORS(
                 JSON.stringify({ success: false, error: 'DB_NOT_CONFIGURED', code: 'DB_NOT_CONFIGURED' }),
                 { status: 503, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } },
@@ -1397,10 +1416,18 @@ export default {
         try {
             const rl = await enforceRateLimit(rateLimitKind);
             if (!rl.allowed) {
+                // The signed team-contacts read keeps its contract shape: a
+                // limited caller gets the closed-set 503, never CORS headers.
+                if (teamUnitContactsActive) {
+                    return teamUnitContactsUnavailableResponse({ request, requestId, reason: 'RATE_LIMITED' });
+                }
                 return withCORS(JSON.stringify({ success: false, error: 'Rate limit excedido', code: 'RATE_LIMITED' }), { status: 429 }, appOrigin);
             }
         } catch {
             if (rateLimitKind === 'auth' || rateLimitKind === 'password_reset') {
+                if (teamUnitContactsActive) {
+                    return teamUnitContactsUnavailableResponse({ request, requestId, reason: 'RATE_LIMITER_UNAVAILABLE' });
+                }
                 return withCORS(
                     JSON.stringify({ success: false, error: 'Controle de abuso indisponível', code: 'RATE_LIMITER_UNAVAILABLE' }),
                     { status: 503, headers: { 'cache-control': 'no-store' } },
@@ -1408,6 +1435,13 @@ export default {
                 );
             }
         }
+
+        // Signed identity/team-unit-contacts/v1 read. It authenticates with its
+        // own HMAC (never a session or CSRF token), so it runs after the storage
+        // and abuse guards and before any session handling. It returns null
+        // while disabled, leaving the path to the unknown-route flow below.
+        const teamUnitContactsResp = await handleTeamUnitContactsRoute({ request, url, env, requestId });
+        if (teamUnitContactsResp) return teamUnitContactsResp;
 
         // D1-only: legacy Sheets credentials/ranges are intentionally not loaded.
 

@@ -58,6 +58,9 @@ service = "skincos-timekeeping"
 APP_ORIGIN = "https://crm.skincos.com.br"
 APP_VERSION = "unreleased"
 ENVIRONMENT = "production"
+# Signed identity/team-unit-contacts/v1 read for crm-api. Fail-closed default:
+# while "false" the path answers like any unknown route.
+TEAM_CONTACTS_READ_ENABLED = "false"
 
 [env.staging]
 name = "skincos-insumos-staging"
@@ -96,6 +99,7 @@ service = "skincos-timekeeping-staging"
 APP_ORIGIN = "https://crm-staging.skincos.com.br"
 APP_VERSION = "unreleased"
 ENVIRONMENT = "staging"
+TEAM_CONTACTS_READ_ENABLED = "false"
 
 # Optional:
 # UNIDADES = "novo-hamburgo,barra-shopping-sul"
@@ -108,3 +112,8 @@ ENVIRONMENT = "staging"
 # - SESSION_SECRET (required)
 # - IDENTITY_PII_KEY (required for employee onboarding)
 # - IDENTITY_WORKFORCE_HMAC_KEY (shared only with workforce/timekeeping)
+# - IDENTITY_TEAM_CONTACTS_READ_HMAC_KEY (optional; at least 32 chars; shared
+#   only with crm-api, which reads it from CRM_TEAM_CONTACTS_READ_HMAC_KEY_FILE).
+#   GET /internal/team/unit-contacts exists only with this key, IDENTITY_PII_KEY,
+#   UNIFIED_TEAM_ENABLED and TEAM_CONTACTS_READ_ENABLED = "true"; apply
+#   migrations/0031_team_contacts_read_nonces.sql (replay guard) before enabling.
