@@ -674,6 +674,35 @@ test('stage batch compensates earlier ads when a later permanent mutation fails'
   assert.equal(firstAdPosts[1].body.creative.creative_id, '811111');
 });
 
+test('a failed compensation keeps the ad_id in the journal of the job in reconciliation', async () => {
+  let firstAdPosts = 0;
+  const { db, context } = gatewayContext(async (url, init) => {
+    const parsed = new URL(url);
+    if (init.method === 'GET') {
+      const adId = parsed.pathname.split('/').pop();
+      return jsonResponse({ id: adId, name: `Old ad ${adId}`, status: 'PAUSED', adset_id: '323456789', creative: { id: `8${adId}` } });
+    }
+    if (parsed.pathname.endsWith('/11111')) {
+      firstAdPosts += 1;
+      // O stage passa; a restauração da compensação é recusada.
+      if (firstAdPosts === 1) return jsonResponse({ success: true });
+    }
+    return jsonResponse({ error: { code: 100, message: 'Invalid parameter', is_transient: false } }, 400);
+  });
+  let caught;
+  try {
+    await __test.stageBatch({ jobs: [replacementJob('11111', 'job:one1'), replacementJob('22222', 'job:two2')] }, context);
+  } catch (error) {
+    caught = error;
+  }
+  assert.ok(caught);
+  assert.equal(caught.compensation.reconciliation_required, true);
+  const update = db.statements.find((entry) => entry.sql.includes('UPDATE meta_ads_publish_jobs') && entry.values[0] === 'reconciliation_required');
+  assert.ok(update);
+  assert.equal(update.values[3], 'job:one1');
+  assert.equal(JSON.parse(update.values[1]).ad_id, '11111');
+});
+
 test('ambiguous update timeout reconciles by reading the final ad state', async () => {
   let calls = 0;
   const intended = {

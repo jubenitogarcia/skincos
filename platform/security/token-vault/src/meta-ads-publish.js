@@ -1102,7 +1102,9 @@ async function compensateStaged(records, context) {
         ok: false,
         error: normalized,
       });
-      await updateJobStatus(context.env, record.operation_key, 'reconciliation_required', normalized);
+      // O ad_id fica no journal: sem ele um create_new em reconciliação não
+      // diz qual anúncio está preso (ver meta-ads-adset-capacity.js).
+      await updateJobStatus(context.env, record.operation_key, 'reconciliation_required', { ...normalized, ad_id: record.ad_id });
     }
   }
   return { reconciliation_required: reconciliationRequired, results };

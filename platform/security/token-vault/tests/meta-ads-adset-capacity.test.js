@@ -205,6 +205,13 @@ class FakeMeta {
     this.calls = [];
     this.archiveSticks = true;
     this.failListing = false;
+    // Ganchos dos testes de corrida: rodam no meio da operação (depois da
+    // classificação, durante os insights; logo depois de cada POST).
+    this.onInsights = null;
+    this.onPost = null;
+    // (adId, { posted }) => 'network' | 'error' | '' para falhar o GET do anúncio.
+    this.failAdRead = null;
+    this.posted = new Set();
   }
 
   async fetch(url, init) {
@@ -225,13 +232,14 @@ class FakeMeta {
         ? `https://graph.facebook.com/v25.0/${parts[1]}/ads?after=${offset + this.pageSize}&effective_status=${encodeURIComponent(JSON.stringify(statuses))}`
         : undefined;
       return jsonResponse({
-        data: page.map(({ id, name, status, effective_status: effective, created_time: created }) => ({
-          id, name, status, effective_status: effective, created_time: created, updated_time: created,
+        data: page.map(({ id, name, status, effective_status: effective, created_time: created, updated_time: updated }) => ({
+          id, name, status, effective_status: effective, created_time: created, updated_time: updated,
         })),
         paging: next ? { next, cursors: { after: 'x' } } : {},
       });
     }
     if (method === 'GET' && parts[1] === `act_${ACCOUNT_ID}` && parts[2] === 'insights') {
+      if (this.onInsights) await this.onInsights(this);
       const filtering = JSON.parse(parsed.searchParams.get('filtering') || '[]');
       const ids = filtering[0]?.value || [];
       return jsonResponse({
@@ -240,6 +248,9 @@ class FakeMeta {
       });
     }
     if (method === 'GET' && parts.length === 2) {
+      const failMode = this.failAdRead ? this.failAdRead(parts[1], { posted: this.posted.has(parts[1]) }) : '';
+      if (failMode === 'network') throw new TypeError('network down');
+      if (failMode === 'error') return jsonResponse({ error: { code: 100, message: 'Invalid parameter', is_transient: false } }, 400);
       const ad = this.ads.get(parts[1]);
       if (!ad) return jsonResponse({ error: { code: 100, message: 'not found' } }, 400);
       return jsonResponse({ ...ad, creative: { id: '777777777' } });
@@ -250,6 +261,8 @@ class FakeMeta {
         ad.status = 'ARCHIVED';
         ad.effective_status = 'ARCHIVED';
       }
+      this.posted.add(parts[1]);
+      if (this.onPost) await this.onPost(parts[1], this);
       return jsonResponse({ success: true });
     }
     return jsonResponse({ error: { code: 100, message: `unexpected ${method} ${parsed.pathname}` } }, 400);
@@ -261,7 +274,8 @@ class FakeMeta {
 }
 
 function ad(id, { status = 'PAUSED', effective = status, ageDays = 30, adset = ADSET_ID } = {}) {
-  return { id, name: `Fixture ${id}`, status, effective_status: effective, created_time: graphTime(NOW - ageDays * DAY), adset_id: adset };
+  const created = graphTime(NOW - ageDays * DAY);
+  return { id, name: `Fixture ${id}`, status, effective_status: effective, created_time: created, updated_time: created, adset_id: adset };
 }
 
 function activeAds(count, start = 100000) {
@@ -686,3 +700,248 @@ test('existing actions keep their lock keys and the workflow contract revision',
   const source = await import('node:fs').then((fs) => fs.readFileSync(new URL('../src/meta-ads-publish.js', import.meta.url), 'utf8'));
   assert.match(source, /const WORKFLOW_CONTRACT_REVISION = 'meta_destination_contract_v18_live_campaign_cta';/);
 });
+
+// ---------------------------------------------------------------------------
+// Correções da revisão de 15/12: corridas, retomada, ambiguidade e códigos.
+
+test('a staged job of another run inserted after the listing blocks the archive without POST', withClock(async () => {
+  const db = new CapacityDb();
+  const meta = new FakeMeta(policyFixture());
+  // Outro run fez stage_batch replace_existing no 1º da política (300002),
+  // deixou-o PAUSED, gravou o job `staged` e já soltou o lock ad:300002.
+  meta.onInsights = () => {
+    db.addJob({ operation_key: 'other:stage:300002', resource_key: 'ad:300002', status: 'staged', action: 'replace_existing' });
+  };
+  const { status, body, calls } = await ensure({ required_free_slots: 1 }, { db, meta });
+  assert.equal(status, 409, JSON.stringify(body));
+  assert.equal(body.detail.message, 'adset_capacity_candidate_changed');
+  assert.equal(body.detail.ambiguous, false);
+  assert.equal(calls.filter((call) => call.method === 'POST').length, 0);
+  assert.equal(db.run.status, 'processing');
+  assert.equal(db.operations[0].status, 'failed');
+  assert.equal([...db.jobs.keys()].some((key) => key.includes(':archive:')), false);
+}));
+
+test('a create_new job whose result carries the candidate ad_id also blocks the archive', withClock(async () => {
+  const db = new CapacityDb();
+  const meta = new FakeMeta(policyFixture());
+  meta.onInsights = () => {
+    db.addJob({
+      operation_key: 'other:create:x', resource_key: `adset:${ADSET_ID}:name:x`, status: 'staged', action: 'create_new',
+      result_json: JSON.stringify({ ad_id: '300002' }),
+    });
+  };
+  const { status, body, calls } = await ensure({ required_free_slots: 1 }, { db, meta });
+  assert.equal(status, 409);
+  assert.equal(body.detail.message, 'adset_capacity_candidate_changed');
+  assert.equal(calls.filter((call) => call.method === 'POST').length, 0);
+}));
+
+test('an ad edited after the listing (updated_time changed) is not archived', withClock(async () => {
+  const meta = new FakeMeta(policyFixture());
+  meta.onInsights = (fake) => {
+    // Criativo trocado e devolvido a PAUSED: mesmo status, outra revisão.
+    fake.ads.get('300002').updated_time = graphTime(NOW - 60_000);
+  };
+  const { status, body, calls, db } = await ensure({ required_free_slots: 1 }, { meta });
+  assert.equal(status, 409);
+  assert.equal(body.detail.message, 'adset_capacity_candidate_changed');
+  assert.equal(calls.filter((call) => call.method === 'POST').length, 0);
+  assert.equal(db.run.status, 'processing');
+}));
+
+test('a lock ad:<id> taken by another run after the classification fails as resource_locked', withClock(async () => {
+  const db = new CapacityDb();
+  const meta = new FakeMeta(policyFixture());
+  meta.onInsights = () => {
+    db.locks.set('ad:300002', { resource_key: 'ad:300002', run_id: 'map_other', operation_key: 'x', expires_at: new Date(NOW + 60_000).toISOString() });
+  };
+  const { status, body, calls } = await ensure({ required_free_slots: 1 }, { db, meta });
+  assert.equal(status, 409);
+  assert.equal(body.detail.message, 'resource_locked:ad:300002');
+  assert.equal(body.detail.ambiguous, false);
+  assert.equal(calls.filter((call) => call.method === 'POST').length, 0);
+  assert.equal(db.run.status, 'processing');
+}));
+
+test('a failed GET of the candidate before the first POST does not send the run to reconciliation', withClock(async () => {
+  const meta = new FakeMeta(policyFixture());
+  meta.failAdRead = (adId, { posted }) => (adId === '300002' && !posted ? 'network' : '');
+  const { status, body, calls, db } = await ensure({ required_free_slots: 1 }, { meta });
+  assert.equal(status, 502, JSON.stringify(body));
+  assert.equal(body.detail.ambiguous, false);
+  assert.equal(db.run.status, 'processing');
+  assert.equal(db.operations[0].status, 'failed');
+  assert.equal(calls.filter((call) => call.method === 'POST').length, 0);
+  assert.equal(db.jobs.size, 0);
+  assert.equal(body.detail.capacity, undefined);
+}));
+
+test('a classified readback failure after an accepted POST is ambiguous, never a terminal failed job', withClock(async () => {
+  const meta = new FakeMeta(policyFixture());
+  meta.failAdRead = (adId, { posted }) => (adId === '300002' && posted ? 'error' : '');
+  const { status, body, calls, db } = await ensure({ required_free_slots: 1 }, { meta });
+  assert.equal(status, 502, JSON.stringify(body));
+  assert.equal(body.detail.message, 'adset_capacity_archive_readback_failed');
+  assert.equal(body.detail.ambiguous, true);
+  assert.equal(db.run.status, 'reconciliation_required');
+  assert.equal(calls.filter((call) => call.method === 'POST').length, 1);
+  const job = db.jobs.get(`${db.operations[0].operation_key}:archive:300002`);
+  assert.equal(job.status, 'reconciliation_required');
+  assert.equal(JSON.parse(job.result_json).ad_id, '300002');
+  assert.equal(body.detail.capacity.unconfirmed_ad_id, '300002');
+  assert.deepEqual(body.detail.capacity.archived_ad_ids, []);
+}));
+
+test('re-running the same operation after a readback mismatch never archives a second ad', withClock(async () => {
+  const db = new CapacityDb();
+  const meta = new FakeMeta(policyFixture());
+  meta.archiveSticks = false;
+  const key = 'capacity-retry-0001';
+  const first = await ensure({ required_free_slots: 1 }, { db, meta, operationKey: key });
+  assert.equal(first.status, 502);
+  assert.equal(first.body.detail.message, 'adset_capacity_archive_readback_mismatch');
+  assert.equal(db.run.status, 'reconciliation_required');
+
+  // Retomada com a mesma chave enquanto a Meta ainda mostra PAUSED: falha
+  // fechada, sem ranking novo e sem POST.
+  const second = await ensure({ required_free_slots: 1 }, { db, meta, operationKey: key });
+  assert.equal(second.status, 409, JSON.stringify(second.body));
+  assert.equal(second.body.detail.message, 'adset_capacity_reconciliation_required');
+  assert.deepEqual(second.body.detail.capacity.unresolved_ad_ids, ['300002']);
+  assert.equal(second.calls.filter((call) => call.method === 'POST').length, 0);
+  assert.equal(second.calls.some((call) => call.path.endsWith('/insights')), false);
+
+  // O arquivamento de 300002 se efetiva depois na Meta: a retomada o conta
+  // como vaga liberada e não arquiva mais nada.
+  Object.assign(meta.ads.get('300002'), { status: 'ARCHIVED', effective_status: 'ARCHIVED' });
+  const third = await ensure({ required_free_slots: 1 }, { db, meta, operationKey: key });
+  assert.equal(third.status, 200, JSON.stringify(third.body));
+  const result = third.body.operation.result;
+  assert.equal(result.archive_needed, 0);
+  assert.equal(result.live_count_before, 49);
+  assert.deepEqual(result.archived.map((entry) => entry.ad_id), ['300002']);
+  assert.equal(result.archived[0].resolved_after_previous_attempt, true);
+  assert.equal(result.archived[0].name, 'Fixture 300002');
+  assert.equal(third.calls.filter((call) => call.method === 'POST').length, 0);
+  const job = db.jobs.get(`${key}:archive:300002`);
+  assert.equal(job.status, 'archived');
+  // O estado anterior do anúncio continua no journal.
+  assert.equal(JSON.parse(job.previous_state_json).status, 'PAUSED');
+  assert.equal(meta.posts().length, 1);
+}));
+
+test('candidate_changed on the second ad reports the ad already archived in this call', withClock(async () => {
+  const meta = new FakeMeta(policyFixture());
+  meta.onPost = (adId, fake) => {
+    // Alguém ativa o 2º da política enquanto o 1º era arquivado.
+    if (adId === '300002') Object.assign(fake.ads.get('300001'), { status: 'ACTIVE', effective_status: 'ACTIVE' });
+  };
+  const { status, body, calls, db } = await ensure({ required_free_slots: 2 }, { meta });
+  assert.equal(status, 409, JSON.stringify(body));
+  assert.equal(body.detail.message, 'adset_capacity_candidate_changed');
+  assert.equal(body.detail.ambiguous, false);
+  assert.deepEqual(body.detail.capacity.archived_ad_ids, ['300002']);
+  assert.equal(body.detail.capacity.archived[0].name, 'Fixture 300002');
+  assert.equal(body.detail.capacity.unconfirmed_ad_id, undefined);
+  assert.deepEqual(calls.filter((call) => call.method === 'POST').map((call) => call.path), ['/v25.0/300002']);
+  assert.equal(db.run.status, 'processing');
+  assert.equal(db.jobs.get(`${db.operations[0].operation_key}:archive:300002`).status, 'archived');
+}));
+
+test('not_reached reports the archived ads when another ad takes the slot in parallel', withClock(async () => {
+  const meta = new FakeMeta(policyFixture());
+  meta.onPost = (adId, fake) => {
+    const intruder = ad('390001', { status: 'ACTIVE' });
+    fake.ads.set(intruder.id, intruder);
+  };
+  const { status, body, db } = await ensure({ required_free_slots: 1 }, { meta });
+  assert.equal(status, 409, JSON.stringify(body));
+  assert.equal(body.detail.message, 'adset_capacity_not_reached');
+  assert.equal(body.detail.ambiguous, false);
+  assert.equal(body.detail.capacity.live_count_after, 50);
+  assert.deepEqual(body.detail.capacity.archived_ad_ids, ['300002']);
+  assert.equal(db.run.status, 'processing');
+}));
+
+test('the journal scan only counts jobs that can touch this adset and fails closed above 500', withClock(async () => {
+  const db = new CapacityDb();
+  for (let index = 0; index < 600; index += 1) {
+    db.addJob({ operation_key: `old:creative:${index}`, resource_key: `creative:${ACCOUNT_ID}:${index}`, status: 'in_progress', action: 'create_creative' });
+    db.addJob({ operation_key: `old:other-adset:${index}`, resource_key: `adset:${OTHER_ADSET_ID}:name:${index}`, status: 'staged', action: 'create_new' });
+  }
+  const meta = new FakeMeta(policyFixture());
+  const ok = await ensure({ required_free_slots: 1 }, { db, meta });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+
+  const crowded = new CapacityDb();
+  for (let index = 0; index < 501; index += 1) {
+    crowded.addJob({ operation_key: `old:stage:${index}`, resource_key: `ad:${910000 + index}`, status: 'staged', action: 'replace_existing' });
+  }
+  const blocked = await ensure({ required_free_slots: 1 }, { db: crowded, meta: new FakeMeta(policyFixture()) });
+  assert.equal(blocked.status, 409);
+  assert.equal(blocked.body.detail.message, 'adset_capacity_jobs_scan_limit');
+  assert.equal(blocked.calls.filter((call) => call.method === 'POST').length, 0);
+}));
+
+test('invalid lifetime insights fail before any POST', withClock(async () => {
+  const fixture = policyFixture();
+  fixture.insights['300002'] = { spend: 'abc', impressions: '0' };
+  const meta = new FakeMeta(fixture);
+  const { status, body, calls, db } = await ensure({ required_free_slots: 1 }, { meta });
+  assert.equal(status, 502);
+  assert.equal(body.detail.message, 'adset_capacity_insights_invalid');
+  assert.equal(body.detail.ambiguous, false);
+  assert.equal(calls.filter((call) => call.method === 'POST').length, 0);
+  assert.equal(db.run.status, 'processing');
+}));
+
+test('more than 10 listing pages fail closed with page_limit', withClock(async () => {
+  const meta = new FakeMeta({ ...policyFixture(), pageSize: 4 });
+  const { status, body, calls } = await ensure({ required_free_slots: 1 }, { meta });
+  assert.equal(status, 409);
+  assert.equal(body.detail.message, 'adset_capacity_page_limit');
+  assert.equal(calls.filter((call) => call.method === 'POST').length, 0);
+  assert.equal(calls.filter((call) => call.path === `/v25.0/${ADSET_ID}/ads`).length, 10);
+}));
+
+test('a retry of the same operation after a partial failure reports earlier archives and keeps the limit of 5', withClock(async () => {
+  const db = new CapacityDb();
+  const meta = new FakeMeta(policyFixture());
+  const key = 'capacity-partial-0001';
+  meta.onPost = (adId, fake) => {
+    if (adId === '300002') Object.assign(fake.ads.get('300001'), { status: 'ACTIVE', effective_status: 'ACTIVE' });
+  };
+  const first = await ensure({ required_free_slots: 2 }, { db, meta, operationKey: key });
+  assert.equal(first.status, 409);
+  assert.equal(db.operations[0].status, 'failed');
+  meta.onPost = null;
+  // Retry do nó HTTP: mesma chave, mesmo corpo. Recalcula ao vivo e informa
+  // também o que a tentativa anterior já arquivou.
+  const second = await ensure({ required_free_slots: 2 }, { db, meta, operationKey: key });
+  assert.equal(second.status, 200, JSON.stringify(second.body));
+  const result = second.body.operation.result;
+  assert.equal(result.live_count_before, 49);
+  assert.equal(result.archive_needed, 1);
+  assert.deepEqual(result.archived.map((entry) => entry.ad_id), ['300002', '300006']);
+  assert.equal(result.archived[0].archived_in_previous_attempt, true);
+  assert.equal(result.archived[0].name, 'Fixture 300002');
+  assert.equal(result.archived[1].archived_in_previous_attempt, undefined);
+  assert.equal(result.live_count_after, 48);
+  assert.deepEqual(second.calls.filter((call) => call.method === 'POST').map((call) => call.path), ['/v25.0/300006']);
+
+  // Com 5 já arquivados pela mesma operação, nada mais sai por ela.
+  const crowded = new CapacityDb();
+  for (const id of ['310001', '310002', '310003', '310004', '310005']) {
+    crowded.addJob({
+      operation_key: `capacity-cap-0001:archive:${id}`, resource_key: `ad:${id}`, status: 'archived', action: 'archive_for_capacity',
+      run_id: 'map_capacity', result_json: JSON.stringify({ ad_id: id, name: `Fixture ${id}` }),
+    });
+  }
+  const capped = await ensure({ required_free_slots: 1 }, { db: crowded, meta: new FakeMeta(policyFixture()), operationKey: 'capacity-cap-0001' });
+  assert.equal(capped.status, 409);
+  assert.equal(capped.body.detail.message, 'adset_capacity_insufficient_candidates');
+  assert.deepEqual(capped.body.detail.capacity.archived_ad_ids, ['310001', '310002', '310003', '310004', '310005']);
+  assert.equal(capped.body.detail.capacity.max_archive_remaining, 0);
+  assert.equal(capped.calls.filter((call) => call.method === 'POST').length, 0);
+}));

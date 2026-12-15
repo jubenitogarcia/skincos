@@ -207,34 +207,53 @@ export function createAdsetCapacityActions(deps) {
     return { ads, pages };
   }
 
+  function jobResultAdId(job) {
+    let result = {};
+    try { result = JSON.parse(capacityText(job && job.result_json) || '{}'); } catch { result = {}; }
+    const adId = capacityText(capacityIsObject(result) ? result.ad_id : '');
+    return /^\d{5,30}$/.test(adId) ? adId : '';
+  }
+
+  function ownArchivePrefix(context) {
+    return `${capacityText(context.operationKey)}:archive:`;
+  }
+
   // Anúncios presos por outro trabalho no journal: job não terminal (de
-  // qualquer run) ou lock `ad:<id>` vigente de outro run.
+  // qualquer run) ou lock `ad:<id>` vigente de outro run. A varredura olha
+  // só jobs que podem tocar este conjunto: `ad:<id>` (replace/archive de
+  // qualquer conjunto; o ID só pesa se estiver na listagem) e `adset:<id>:*`
+  // (create_new deste conjunto). Jobs de criativo e de outros conjuntos não
+  // contam para o limite da varredura.
   async function loadInFlightAdIds(context, adsetId) {
     const terminal = ADSET_CAPACITY_TERMINAL_JOB_STATUSES;
+    const adsetPrefix = `adset:${adsetId}:`;
     const jobs = await dbAll(context.env,
       `SELECT run_id, operation_key, resource_key, status, result_json
          FROM meta_ads_publish_jobs
         WHERE status NOT IN (${terminal.map(() => '?').join(', ')})
+          AND (resource_key LIKE 'ad:%' OR substr(resource_key, 1, ?) = ?)
         LIMIT ${ADSET_CAPACITY_MAX_JOB_ROWS + 1}`,
-      ...terminal,
+      ...terminal, adsetPrefix.length, adsetPrefix,
     );
-    if (jobs.length > ADSET_CAPACITY_MAX_JOB_ROWS) throw reject('adset_capacity_jobs_scan_limit', 409);
-    const ownPrefix = `${capacityText(context.operationKey)}:archive:`;
+    const ownPrefix = ownArchivePrefix(context);
+    const relevant = jobs.filter((job) => {
+      const resourceKey = capacityText(job.resource_key);
+      return /^ad:\d{5,30}$/.test(resourceKey) || resourceKey.startsWith(adsetPrefix);
+    });
+    if (relevant.length > ADSET_CAPACITY_MAX_JOB_ROWS) throw reject('adset_capacity_jobs_scan_limit', 409);
     const ids = new Set();
-    for (const job of jobs) {
+    for (const job of relevant) {
       // Um job de arquivamento desta mesma operação (tentativa anterior) não
-      // a bloqueia: o readAd antes do POST confere o estado real.
+      // entra aqui: resolvePreviousAttempt já o conferiu no início da chamada.
       if (capacityText(job.operation_key).startsWith(ownPrefix)) continue;
       const resourceKey = capacityText(job.resource_key);
       const adMatch = resourceKey.match(/^ad:(\d{5,30})$/);
-      let result = {};
-      try { result = JSON.parse(capacityText(job.result_json) || '{}'); } catch { result = {}; }
-      const resultAdId = capacityText(capacityIsObject(result) ? result.ad_id : '');
+      const resultAdId = jobResultAdId(job);
       if (adMatch) ids.add(adMatch[1]);
-      if (/^\d{5,30}$/.test(resultAdId)) ids.add(resultAdId);
+      if (resultAdId) ids.add(resultAdId);
       // Um create_new deste conjunto sem ad_id no journal (por exemplo, em
       // reconciliation_required) pode ser qualquer anúncio: falha fechada.
-      if (!adMatch && !/^\d{5,30}$/.test(resultAdId) && resourceKey.startsWith(`adset:${adsetId}:`)) {
+      if (!adMatch && !resultAdId && resourceKey.startsWith(adsetPrefix)) {
         throw reject('adset_capacity_in_flight_unresolved', 409);
       }
     }
@@ -349,19 +368,69 @@ export function createAdsetCapacityActions(deps) {
       .map((ad, index) => ({ ...ad, rank: index + 1 }));
   }
 
-  // (g) Um anúncio por vez: readAd, POST status=ARCHIVED pelo limitador,
-  // readback exigindo ARCHIVED, job no journal.
-  async function archiveOne(auth, adsetId, candidate, context) {
+  // Job não terminal de outra operação que prende o anúncio agora (lido de
+  // novo logo antes do POST, depois do lock `ad:<id>`): fecha a janela entre
+  // a classificação e o arquivamento, em que outro run pode ter feito
+  // stage_batch replace_existing no candidato e já ter soltado o lock.
+  async function findBlockingJob(context, adId) {
+    const terminal = ADSET_CAPACITY_TERMINAL_JOB_STATUSES;
+    const jobs = await dbAll(context.env,
+      `SELECT operation_key, resource_key, status, result_json
+         FROM meta_ads_publish_jobs
+        WHERE status NOT IN (${terminal.map(() => '?').join(', ')})
+          AND (resource_key = ? OR instr(result_json, ?) > 0)
+        LIMIT ${ADSET_CAPACITY_MAX_JOB_ROWS + 1}`,
+      ...terminal, `ad:${adId}`, adId,
+    );
+    const ownPrefix = ownArchivePrefix(context);
+    return jobs.find((job) => (
+      !terminal.includes(capacityText(job.status))
+      && !capacityText(job.operation_key).startsWith(ownPrefix)
+      && (capacityText(job.resource_key) === `ad:${adId}` || jobResultAdId(job) === adId)
+    )) || null;
+  }
+
+  function sameRevision(listed, current) {
+    const left = capacityText(listed);
+    const right = capacityText(current);
+    if (!left || !right) return false;
+    if (left === right) return true;
+    const leftMs = parseCreatedMs(left);
+    const rightMs = parseCreatedMs(right);
+    return Number.isFinite(leftMs) && leftMs === rightMs;
+  }
+
+  function archivedEntry(candidate, previousEffective, extra = {}) {
+    return {
+      ad_id: candidate.id,
+      name: candidate.name,
+      created_time: candidate.created_time,
+      effective_status_before: previousEffective || candidate.effective_status,
+      spend: candidate.spend,
+      impressions: candidate.impressions,
+      rank: candidate.rank,
+      ...extra,
+    };
+  }
+
+  // (g) Um anúncio por vez: lock `ad:<id>`, journal de novo, readAd com a
+  // mesma revisão da listagem, POST status=ARCHIVED pelo limitador, readback
+  // exigindo ARCHIVED, job no journal. `progress.postPending` só fica true
+  // entre o início do POST e o readback confirmado: é a única janela em que
+  // o efeito na Meta pode ser desconhecido.
+  async function archiveOne(auth, adsetId, candidate, context, progress) {
     const jobKey = `${capacityText(context.operationKey)}:archive:${candidate.id}`;
     const resourceKey = `ad:${candidate.id}`;
     await acquireLocks(context.env, context.runId, context.operationKey, [resourceKey]).catch((error) => {
       throw failure(capacityText(error && error.message) || 'resource_locked', { classification: 'transient', retryable: true, http_status: 409 });
     });
+    if (await findBlockingJob(context, candidate.id)) throw reject('adset_capacity_candidate_changed', 409);
     const previous = await readAd(auth, candidate.id, context);
     const previousStatus = capacityText(previous && previous.status).toUpperCase();
     const previousEffective = capacityText(previous && previous.effective_status).toUpperCase();
     if (capacityText(previous && previous.adset_id) !== adsetId || previousStatus !== 'PAUSED'
-      || ADSET_CAPACITY_REVIEW_STATUSES.includes(previousEffective)) {
+      || ADSET_CAPACITY_REVIEW_STATUSES.includes(previousEffective)
+      || !sameRevision(candidate.updated_time, previous && previous.updated_time)) {
       throw reject('adset_capacity_candidate_changed', 409);
     }
     const record = {
@@ -375,6 +444,9 @@ export function createAdsetCapacityActions(deps) {
       resource_key: resourceKey,
       ad_id: candidate.id,
       adset_id: adsetId,
+      name: candidate.name,
+      created_time: candidate.created_time,
+      effective_status_before: previousEffective,
       previous_state: sanitizeGraphValue(previous),
       policy: ADSET_CAPACITY_POLICY,
       rank: candidate.rank,
@@ -384,9 +456,21 @@ export function createAdsetCapacityActions(deps) {
     // O job entra como `archiving` antes do POST: outro run que leia o
     // journal no meio do caminho já vê o anúncio como em voo.
     await upsertJob(context.env, context.runId, record, 'archiving');
+    let posted = false;
+    progress.postPending = candidate.id;
     try {
       await updateAdWithReconciliation(auth, candidate.id, { status: 'ARCHIVED' }, context);
-      const after = await readAd(auth, candidate.id, context);
+      posted = true;
+      let after;
+      try {
+        after = await readAd(auth, candidate.id, context);
+      } catch {
+        // O POST foi aceito; sem readback o efeito é desconhecido, seja qual
+        // for a classificação do erro de leitura (inclusive orçamento).
+        throw failure('adset_capacity_archive_readback_failed', {
+          classification: 'ambiguous', ambiguous: true, retryable: false, http_status: 502,
+        });
+      }
       if (capacityText(after && after.status).toUpperCase() !== 'ARCHIVED') {
         throw failure('adset_capacity_archive_readback_mismatch', {
           classification: 'ambiguous', ambiguous: true, retryable: false, http_status: 502,
@@ -394,36 +478,124 @@ export function createAdsetCapacityActions(deps) {
       }
       await upsertJob(context.env, context.runId, { ...record, archive_readback: sanitizeGraphValue(after) }, 'archived');
     } catch (error) {
-      const ambiguous = !(error && typeof error === 'object' && error.classification) || Boolean(error.ambiguous);
+      const ambiguous = posted || !(error && typeof error === 'object' && error.classification) || Boolean(error.ambiguous);
       try {
         await updateJobStatus(context.env, jobKey, ambiguous ? 'reconciliation_required' : 'failed', {
-          ad_id: candidate.id,
+          ...record,
+          previous_state: undefined,
           error: capacityText(error && error.message).slice(0, 300),
         });
       } catch {
         // O erro original é o que importa; o job fica como `archiving`
         // (não terminal), o que mantém o anúncio fora de novos candidatos.
       }
+      // Recusa conhecida da Meta no POST: nada mudou, o POST não fica em aberto.
+      if (!ambiguous) progress.postPending = '';
+      if (ambiguous && !(error && typeof error === 'object' && error.classification && error.ambiguous)) {
+        throw failure(capacityText(error && error.message) || 'adset_capacity_archive_unverified', {
+          classification: 'ambiguous', ambiguous: true, retryable: false, http_status: 502,
+        });
+      }
       throw error;
     }
+    progress.postPending = '';
+    return archivedEntry(candidate, previousEffective);
+  }
+
+  function savedEntry(adId, saved, extra) {
     return {
-      ad_id: candidate.id,
-      name: candidate.name,
-      created_time: candidate.created_time,
-      effective_status_before: previousEffective || candidate.effective_status,
-      spend: candidate.spend,
-      impressions: candidate.impressions,
-      rank: candidate.rank,
+      ad_id: adId,
+      name: capacityText(saved.name),
+      created_time: capacityText(saved.created_time),
+      effective_status_before: capacityText(saved.effective_status_before) || 'PAUSED',
+      spend: Number(saved.spend || 0),
+      impressions: Number(saved.impressions || 0),
+      rank: Number(saved.rank || 0),
+      ...extra,
     };
+  }
+
+  // Tentativas anteriores desta mesma operation_key (retry do nó HTTP depois
+  // de uma falha). Arquivamentos já confirmados (`archived`) entram no
+  // resultado e no limite de 5 por operação. Os que pararam com o efeito
+  // desconhecido (`archiving` ou `reconciliation_required`) são lidos antes de
+  // qualquer ranking novo: ARCHIVED vira job `archived` e conta como vaga já
+  // liberada; qualquer outro estado falha fechado, sem POST. Assim uma
+  // retomada nunca arquiva um segundo anúncio no lugar de um primeiro que
+  // ainda pode sair na Meta.
+  async function resolvePreviousAttempt(auth, adsetId, context) {
+    const prefix = ownArchivePrefix(context);
+    const terminal = ADSET_CAPACITY_TERMINAL_JOB_STATUSES;
+    const rows = await dbAll(context.env,
+      `SELECT operation_key, resource_key, status, result_json
+         FROM meta_ads_publish_jobs
+        WHERE substr(operation_key, 1, ?) = ?
+        LIMIT ${ADSET_CAPACITY_MAX_JOB_ROWS + 1}`,
+      prefix.length, prefix,
+    );
+    const own = rows
+      .filter((job) => capacityText(job.operation_key).startsWith(prefix))
+      .sort((left, right) => (capacityText(left.operation_key) < capacityText(right.operation_key) ? -1 : 1));
+    if (own.length > ADSET_CAPACITY_MAX_JOB_ROWS) throw reject('adset_capacity_jobs_scan_limit', 409);
+    const resolved = [];
+    const unresolved = [];
+    for (const job of own) {
+      const status = capacityText(job.status);
+      let saved = {};
+      try { saved = JSON.parse(capacityText(job.result_json) || '{}'); } catch { saved = {}; }
+      if (!capacityIsObject(saved)) saved = {};
+      const adId = jobResultAdId(job) || capacityText(job.resource_key).replace(/^ad:/, '');
+      if (status === 'archived' && /^\d{5,30}$/.test(adId)) {
+        resolved.push(savedEntry(adId, saved, { archived_in_previous_attempt: true }));
+        continue;
+      }
+      // `failed` (recusa conhecida, nada mudou) e demais terminais não contam.
+      if (terminal.includes(status)) continue;
+      if (!/^\d{5,30}$/.test(adId)) {
+        unresolved.push(capacityText(job.operation_key).slice(prefix.length));
+        continue;
+      }
+      const current = await readAd(auth, adId, context);
+      if (capacityText(current && current.status).toUpperCase() !== 'ARCHIVED') {
+        unresolved.push(adId);
+        continue;
+      }
+      // Só status e result_json mudam; previous_state_json fica como estava.
+      await updateJobStatus(context.env, capacityText(job.operation_key), 'archived', {
+        ...saved,
+        ad_id: adId,
+        error: undefined,
+        archive_readback: sanitizeGraphValue(current),
+        resolved_after_previous_attempt: true,
+      });
+      resolved.push(savedEntry(adId, saved, { archived_in_previous_attempt: true, resolved_after_previous_attempt: true }));
+    }
+    if (unresolved.length) {
+      throw reject('adset_capacity_reconciliation_required', 409, {
+        capacity: {
+          adset_id: adsetId,
+          unresolved_ad_ids: unresolved,
+          archived_ad_ids: resolved.map((entry) => entry.ad_id),
+          archived: resolved,
+        },
+      });
+    }
+    return resolved;
   }
 
   async function ensureAdsetCapacity(body, context) {
     const input = capacityIsObject(body) ? body : {};
-    let mutated = false;
+    // `postPending` marca o único trecho em que uma falha é ambígua: entre o
+    // início de um POST e o readback ARCHIVED confirmado. `archived` guarda o
+    // que já saiu nesta chamada, para que qualquer falha posterior o informe.
+    const progress = { postPending: '', archived: [], adsetId: '' };
     try {
       const request = normalizeRequest(input);
+      progress.adsetId = request.adsetId;
       const auth = await resolveGraphAuth(input, context);
       const { protectedIds } = await loadAuthorizedAdset(auth.tokenId, request.adsetId, context.env);
+      const previousAttempt = await resolvePreviousAttempt(auth, request.adsetId, context);
+      progress.archived.push(...previousAttempt);
       const before = await listLiveAds(auth, request.adsetId, context);
       const liveCountBefore = before.ads.length;
       const archiveNeeded = Math.max(0, liveCountBefore + request.requiredFreeSlots - ADSET_AD_LIMIT);
@@ -440,7 +612,7 @@ export function createAdsetCapacityActions(deps) {
       if (archiveNeeded === 0) {
         return sanitizeGraphValue({
           ...base,
-          archived: [],
+          archived: [...progress.archived],
           live_count_after: liveCountBefore,
           available_after: ADSET_AD_LIMIT - liveCountBefore,
           candidates: null,
@@ -451,7 +623,10 @@ export function createAdsetCapacityActions(deps) {
       const { counts, eligible } = classify(before.ads, {
         excludeAdIds: request.excludeAdIds, inFlight, protectedIds, nowMs: Date.now(),
       });
-      if (archiveNeeded > eligible.length || archiveNeeded > request.maxArchive) {
+      // O que tentativas anteriores desta operação já arquivaram entra no
+      // limite de 5 por operação.
+      const maxArchive = request.maxArchive - previousAttempt.length;
+      if (archiveNeeded > eligible.length || archiveNeeded > maxArchive) {
         throw reject('adset_capacity_insufficient_candidates', 409, {
           capacity: {
             adset_id: request.adsetId,
@@ -460,6 +635,7 @@ export function createAdsetCapacityActions(deps) {
             required_free_slots: request.requiredFreeSlots,
             archive_needed: archiveNeeded,
             max_archive: request.maxArchive,
+            ...(previousAttempt.length ? { max_archive_remaining: Math.max(0, maxArchive) } : {}),
             candidates: counts,
           },
         });
@@ -469,47 +645,63 @@ export function createAdsetCapacityActions(deps) {
       const ranked = rankCandidates(eligible, delivery);
       const selected = ranked.slice(0, archiveNeeded);
 
-      const archived = [];
       for (const candidate of selected) {
-        mutated = true;
-        archived.push(await archiveOne(auth, request.adsetId, candidate, context));
+        progress.archived.push(await archiveOne(auth, request.adsetId, candidate, context, progress));
       }
 
       // (h) Recontagem ao vivo. Os IDs com readback ARCHIVED confirmado não
       // contam, mesmo que a listagem ainda os traga por atraso de propagação.
-      const archivedIds = new Set(archived.map((entry) => entry.ad_id));
+      const archivedIds = new Set(progress.archived.map((entry) => entry.ad_id));
       const after = await listLiveAds(auth, request.adsetId, context);
       const liveCountAfter = after.ads.filter((ad) => !archivedIds.has(ad.id)).length;
       const availableAfter = ADSET_AD_LIMIT - liveCountAfter;
       if (availableAfter < request.requiredFreeSlots) {
         // Alguém ocupou vaga em paralelo. Os arquivamentos feitos estão no
-        // journal; repetir a operação recalcula a partir do estado ao vivo.
+        // journal; uma nova operação recalcula a partir do estado ao vivo.
         throw failure('adset_capacity_not_reached', {
           classification: 'transient', retryable: false, http_status: 409,
           capacity: {
             adset_id: request.adsetId,
             live_count_after: liveCountAfter,
             required_free_slots: request.requiredFreeSlots,
-            archived_ad_ids: [...archivedIds],
           },
         });
       }
       return sanitizeGraphValue({
         ...base,
-        archived,
+        archived: [...progress.archived],
         live_count_after: liveCountAfter,
         available_after: availableAfter,
         candidates: counts,
       });
-    } catch (error) {
-      if (mutated) throw error;
-      // Antes do primeiro POST nada mudou na Meta: uma falha de leitura nunca
-      // leva o run a `reconciliation_required`.
-      if (error && typeof error === 'object' && error.classification) {
+    } catch (caught) {
+      let error = caught;
+      if (progress.postPending) {
+        // Falha com um POST em aberto: archiveOne já a marcou como ambígua
+        // quando o efeito é desconhecido (o run vai para reconciliação).
+        if (!(error && typeof error === 'object' && error.classification)) {
+          error = failure(capacityText(error && error.message) || 'adset_capacity_archive_unverified', {
+            classification: 'ambiguous', ambiguous: true, retryable: false, http_status: 502,
+          });
+        }
+      } else if (error && typeof error === 'object' && error.classification) {
+        // Nenhum POST em aberto: leitura, lock ou journal nunca levam o run a
+        // `reconciliation_required`; os arquivamentos já confirmados estão no
+        // journal e seguem no detalhe do erro.
         error.ambiguous = false;
-        throw error;
+      } else {
+        error = failure('adset_capacity_read_failed', { classification: 'transient', retryable: false, http_status: 502 });
       }
-      throw failure('adset_capacity_read_failed', { classification: 'transient', retryable: false, http_status: 502 });
+      if (progress.archived.length || progress.postPending) {
+        error.capacity = {
+          adset_id: progress.adsetId,
+          ...(capacityIsObject(error.capacity) ? error.capacity : {}),
+          archived_ad_ids: progress.archived.map((entry) => entry.ad_id),
+          archived: progress.archived.map((entry) => ({ ...entry })),
+          ...(progress.postPending ? { unconfirmed_ad_id: progress.postPending } : {}),
+        };
+      }
+      throw error;
     }
   }
 

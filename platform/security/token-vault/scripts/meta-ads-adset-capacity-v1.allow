@@ -38,3 +38,5 @@ createAdsetCapacityActions
 adsetCapacityInternals
 adsetCapacityActions
 capacityActions
+# Compensação do stage_batch: o job em reconciliation_required mantém o ad_id.
+compensateStaged
