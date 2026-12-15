@@ -13,12 +13,15 @@
 //      PREAPPROVED);
 //   3. ordem: sem entrega (spend = 0 e impressions = 0 vitalícios) primeiro,
 //      depois menor gasto vitalício, depois o mais antigo, desempate pelo ID;
-//   4. no máximo 5 arquivamentos por chamada; sem candidatos suficientes a
-//      ação falha fechada (`adset_capacity_insufficient_candidates`, 409).
+//   4. no máximo 5 arquivamentos por chamada (`max_archive` de 0 a 5; o
+//      workflow reparte 5 por execução entre os conjuntos); sem candidatos
+//      suficientes a ação falha fechada (`adset_capacity_insufficient_candidates`, 409).
+//   5. anúncios create_new do próprio run (journal, mesmo run_id e conjunto)
+//      que já estão vivos no conjunto ocupam as vagas pedidas: numa retomada
+//      depois do stage_batch eles são descontados de `required_free_slots`.
 //
 // O módulo recebe as primitivas do gateway por injeção (autenticação,
-// graphRequest com o limitador de mutações, readAd, reconciliação de update,
-// journal de jobs e locks). Não muda WORKFLOW_CONTRACT_REVISION: a capacidade
+// graphRequest com o limitador de mutações, readAd, journal de jobs e locks). Não muda WORKFLOW_CONTRACT_REVISION: a capacidade
 // é anunciada numa chave nova (`capabilities.adset_capacity`).
 
 export const ADSET_CAPACITY_REVISION = 'adset_capacity_archive_v1';
@@ -55,6 +58,14 @@ const ADSET_CAPACITY_REVIEW_STATUSES = Object.freeze(['PENDING_REVIEW', 'IN_PROC
 // Status de job que não prendem mais o anúncio. Qualquer outro (inclusive um
 // desconhecido) conta como "em voo": na dúvida o anúncio não é arquivado.
 const ADSET_CAPACITY_TERMINAL_JOB_STATUSES = Object.freeze(['active', 'rolled_back', 'archived', 'failed']);
+// Falhas que o graphRequest lança antes do fetch (limitador de mutações e
+// orçamento da operação): o POST não foi enviado.
+const ADSET_CAPACITY_POST_NOT_SENT = Object.freeze([
+  'meta_graph_rate_wait_budget_exhausted',
+  'meta_graph_rate_state_unavailable',
+  'meta_graph_request_budget_exhausted',
+  'meta_graph_rate_reservation_expired',
+]);
 
 function capacityText(value) {
   return String(value ?? '').trim();
@@ -99,7 +110,6 @@ export function createAdsetCapacityActions(deps) {
     graphUrl,
     validatePagingUrl,
     readAd,
-    updateAdWithReconciliation,
     upsertJob,
     updateJobStatus,
     acquireLocks,
@@ -110,7 +120,7 @@ export function createAdsetCapacityActions(deps) {
     dbAll,
   } = deps || {};
   for (const [name, dep] of Object.entries({
-    resolveGraphAuth, graphRequest, graphUrl, validatePagingUrl, readAd, updateAdWithReconciliation,
+    resolveGraphAuth, graphRequest, graphUrl, validatePagingUrl, readAd,
     upsertJob, updateJobStatus, acquireLocks, sanitizeGraphValue, normalizeNumericId, failure, dbFirst, dbAll,
   })) {
     if (typeof dep !== 'function') throw new Error(`adset_capacity_dependency_missing:${name}`);
@@ -127,7 +137,9 @@ export function createAdsetCapacityActions(deps) {
     let maxArchive = ADSET_CAPACITY_MAX_ARCHIVE;
     if (capacityPresent(body.max_archive)) {
       maxArchive = Number(body.max_archive);
-      if (!Number.isInteger(maxArchive) || maxArchive < 1 || maxArchive > ADSET_CAPACITY_MAX_ARCHIVE) {
+      // 0 é válido: o workflow reparte 5 arquivamentos por execução entre os
+      // conjuntos, e um conjunto sem orçamento só passa se não precisar arquivar.
+      if (!Number.isInteger(maxArchive) || maxArchive < 0 || maxArchive > ADSET_CAPACITY_MAX_ARCHIVE) {
         throw reject('adset_capacity_max_archive_invalid');
       }
     }
@@ -269,6 +281,35 @@ export function createAdsetCapacityActions(deps) {
     return ids;
   }
 
+  // Anúncios que create_new do PRÓPRIO run já criou neste conjunto (qualquer
+  // status do job). Numa retomada depois do stage_batch eles já estão vivos
+  // e o stage faz replay sem criar nada: as vagas pedidas já estão ocupadas
+  // por eles e não podem virar arquivamento de anúncios antigos.
+  async function loadOwnRunCreatedAdIds(context, adsetId) {
+    const runId = capacityText(context.runId);
+    const adsetPrefix = `adset:${adsetId}:`;
+    if (!runId) return new Set();
+    const jobs = await dbAll(context.env,
+      `SELECT run_id, operation_key, resource_key, action, status, result_json
+         FROM meta_ads_publish_jobs
+        WHERE run_id = ? AND substr(resource_key, 1, ?) = ?
+        LIMIT ${ADSET_CAPACITY_MAX_JOB_ROWS + 1}`,
+      runId, adsetPrefix.length, adsetPrefix,
+    );
+    const own = jobs.filter((job) => (
+      capacityText(job.run_id) === runId
+      && capacityText(job.resource_key).startsWith(adsetPrefix)
+      && capacityText(job.action) === 'create_new'
+    ));
+    if (own.length > ADSET_CAPACITY_MAX_JOB_ROWS) throw reject('adset_capacity_jobs_scan_limit', 409);
+    const ids = new Set();
+    for (const job of own) {
+      const adId = jobResultAdId(job);
+      if (adId) ids.add(adId);
+    }
+    return ids;
+  }
+
   function parseCreatedMs(value) {
     // A Graph devolve `2026-12-01T10:00:00-0300`; normaliza o fuso para
     // `-03:00` antes de interpretar.
@@ -400,6 +441,19 @@ export function createAdsetCapacityActions(deps) {
     return Number.isFinite(leftMs) && leftMs === rightMs;
   }
 
+  // POST com efeito conhecido "nada mudou": a resposta HTTP 4xx da Meta ao
+  // próprio POST, já classificada pelo graphRequest e não ambígua, ou uma
+  // recusa do limitador de mutações, que o graphRequest lança antes de
+  // enviar qualquer coisa (o POST nem saiu). Todo o resto (rede, timeout,
+  // 5xx, erro sem classificação) é tratado como efeito desconhecido.
+  function isPostRefusal(error) {
+    if (!error || typeof error !== 'object' || !capacityText(error.classification)) return false;
+    if (error.ambiguous) return false;
+    if (ADSET_CAPACITY_POST_NOT_SENT.includes(capacityText(error.message))) return true;
+    const status = Number(error.http_status);
+    return Number.isInteger(status) && status >= 400 && status < 500;
+  }
+
   function archivedEntry(candidate, previousEffective, extra = {}) {
     return {
       ad_id: candidate.id,
@@ -456,47 +510,63 @@ export function createAdsetCapacityActions(deps) {
     // O job entra como `archiving` antes do POST: outro run que leia o
     // journal no meio do caminho já vê o anúncio como em voo.
     await upsertJob(context.env, context.runId, record, 'archiving');
-    let posted = false;
-    progress.postPending = candidate.id;
-    try {
-      await updateAdWithReconciliation(auth, candidate.id, { status: 'ARCHIVED' }, context);
-      posted = true;
-      let after;
+    const markJob = async (status, error) => {
       try {
-        after = await readAd(auth, candidate.id, context);
-      } catch {
-        // O POST foi aceito; sem readback o efeito é desconhecido, seja qual
-        // for a classificação do erro de leitura (inclusive orçamento).
-        throw failure('adset_capacity_archive_readback_failed', {
-          classification: 'ambiguous', ambiguous: true, retryable: false, http_status: 502,
-        });
-      }
-      if (capacityText(after && after.status).toUpperCase() !== 'ARCHIVED') {
-        throw failure('adset_capacity_archive_readback_mismatch', {
-          classification: 'ambiguous', ambiguous: true, retryable: false, http_status: 502,
-        });
-      }
-      await upsertJob(context.env, context.runId, { ...record, archive_readback: sanitizeGraphValue(after) }, 'archived');
-    } catch (error) {
-      const ambiguous = posted || !(error && typeof error === 'object' && error.classification) || Boolean(error.ambiguous);
-      try {
-        await updateJobStatus(context.env, jobKey, ambiguous ? 'reconciliation_required' : 'failed', {
+        await updateJobStatus(context.env, jobKey, status, {
           ...record,
           previous_state: undefined,
           error: capacityText(error && error.message).slice(0, 300),
         });
       } catch {
         // O erro original é o que importa; o job fica como `archiving`
-        // (não terminal), o que mantém o anúncio fora de novos candidatos.
+        // (não terminal), o que mantém o anúncio fora de novos candidatos e
+        // faz a retomada da mesma operação conferir o anúncio antes de tudo.
       }
-      // Recusa conhecida da Meta no POST: nada mudou, o POST não fica em aberto.
-      if (!ambiguous) progress.postPending = '';
-      if (ambiguous && !(error && typeof error === 'object' && error.classification && error.ambiguous)) {
-        throw failure(capacityText(error && error.message) || 'adset_capacity_archive_unverified', {
-          classification: 'ambiguous', ambiguous: true, retryable: false, http_status: 502,
-        });
+    };
+    const unverified = (code) => failure(code, {
+      classification: 'ambiguous', ambiguous: true, retryable: false, http_status: 502,
+    });
+    progress.postPending = candidate.id;
+    // POST direto pelo limitador, sem updateAdWithReconciliation: a leitura
+    // de reconciliação interna dele, se falhasse com erro classificado,
+    // transformaria um POST de efeito desconhecido em falha "conhecida".
+    try {
+      await graphRequest(graphUrl(auth.apiVersion, candidate.id), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ status: 'ARCHIVED' }),
+      }, auth, context);
+    } catch (error) {
+      if (isPostRefusal(error)) {
+        // Recusa conhecida da Meta ao próprio POST: nada mudou.
+        await markJob('failed', error);
+        progress.postPending = '';
+        throw error;
       }
-      throw error;
+      // Rede, timeout, 5xx, erro sem classificação ou qualquer outra coisa:
+      // o efeito é desconhecido. A retomada da mesma operação lê o anúncio
+      // (resolvePreviousAttempt) antes de qualquer outro POST.
+      await markJob('reconciliation_required', error);
+      throw unverified('adset_capacity_archive_unverified');
+    }
+    try {
+      let after;
+      try {
+        after = await readAd(auth, candidate.id, context);
+      } catch {
+        // O POST foi aceito; sem readback o efeito é desconhecido, seja qual
+        // for a classificação do erro de leitura (inclusive orçamento).
+        throw unverified('adset_capacity_archive_readback_failed');
+      }
+      if (capacityText(after && after.status).toUpperCase() !== 'ARCHIVED') {
+        throw unverified('adset_capacity_archive_readback_mismatch');
+      }
+      await upsertJob(context.env, context.runId, { ...record, archive_readback: sanitizeGraphValue(after) }, 'archived');
+    } catch (error) {
+      // Depois de um POST aceito tudo é ambíguo, inclusive falha do journal.
+      await markJob('reconciliation_required', error);
+      if (error && typeof error === 'object' && error.classification === 'ambiguous' && error.ambiguous) throw error;
+      throw unverified('adset_capacity_archive_unverified');
     }
     progress.postPending = '';
     return archivedEntry(candidate, previousEffective);
@@ -598,7 +668,13 @@ export function createAdsetCapacityActions(deps) {
       progress.archived.push(...previousAttempt);
       const before = await listLiveAds(auth, request.adsetId, context);
       const liveCountBefore = before.ads.length;
-      const archiveNeeded = Math.max(0, liveCountBefore + request.requiredFreeSlots - ADSET_AD_LIMIT);
+      // Retomada depois do stage_batch: os anúncios que o próprio run já
+      // criou e estão vivos ocupam as vagas pedidas (o stage faz replay e
+      // não cria de novo). Só o restante precisa de vaga livre.
+      const ownRunCreated = await loadOwnRunCreatedAdIds(context, request.adsetId);
+      const ownRunLiveAds = before.ads.map((ad) => ad.id).filter((id) => ownRunCreated.has(id)).sort(compareIds);
+      const freeSlotsNeeded = Math.max(0, request.requiredFreeSlots - ownRunLiveAds.length);
+      const archiveNeeded = Math.max(0, liveCountBefore + freeSlotsNeeded - ADSET_AD_LIMIT);
       const base = {
         policy_revision: ADSET_CAPACITY_REVISION,
         policy: ADSET_CAPACITY_POLICY,
@@ -607,6 +683,8 @@ export function createAdsetCapacityActions(deps) {
         max_archive: request.maxArchive,
         live_count_before: liveCountBefore,
         required_free_slots: request.requiredFreeSlots,
+        own_run_live_ads: ownRunLiveAds,
+        free_slots_needed: freeSlotsNeeded,
         archive_needed: archiveNeeded,
       };
       if (archiveNeeded === 0) {
@@ -620,8 +698,9 @@ export function createAdsetCapacityActions(deps) {
       }
 
       const inFlight = await loadInFlightAdIds(context, request.adsetId);
+      // Os anúncios do próprio run nunca são candidatos: contam como alvos do run.
       const { counts, eligible } = classify(before.ads, {
-        excludeAdIds: request.excludeAdIds, inFlight, protectedIds, nowMs: Date.now(),
+        excludeAdIds: [...request.excludeAdIds, ...ownRunLiveAds], inFlight, protectedIds, nowMs: Date.now(),
       });
       // O que tentativas anteriores desta operação já arquivaram entra no
       // limite de 5 por operação.
@@ -633,6 +712,8 @@ export function createAdsetCapacityActions(deps) {
             limit: ADSET_AD_LIMIT,
             live_count: liveCountBefore,
             required_free_slots: request.requiredFreeSlots,
+            own_run_live_ads: ownRunLiveAds,
+            free_slots_needed: freeSlotsNeeded,
             archive_needed: archiveNeeded,
             max_archive: request.maxArchive,
             ...(previousAttempt.length ? { max_archive_remaining: Math.max(0, maxArchive) } : {}),
@@ -655,7 +736,7 @@ export function createAdsetCapacityActions(deps) {
       const after = await listLiveAds(auth, request.adsetId, context);
       const liveCountAfter = after.ads.filter((ad) => !archivedIds.has(ad.id)).length;
       const availableAfter = ADSET_AD_LIMIT - liveCountAfter;
-      if (availableAfter < request.requiredFreeSlots) {
+      if (availableAfter < freeSlotsNeeded) {
         // Alguém ocupou vaga em paralelo. Os arquivamentos feitos estão no
         // journal; uma nova operação recalcula a partir do estado ao vivo.
         throw failure('adset_capacity_not_reached', {
@@ -664,6 +745,7 @@ export function createAdsetCapacityActions(deps) {
             adset_id: request.adsetId,
             live_count_after: liveCountAfter,
             required_free_slots: request.requiredFreeSlots,
+            free_slots_needed: freeSlotsNeeded,
           },
         });
       }

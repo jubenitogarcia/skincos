@@ -11,8 +11,17 @@ política decidida pelo dono em 15/12/2026.
 
 ## 1. Política (decisão de 15/12/2026)
 
-- **Quantidade:** `archive_needed = max(0, live_count + required_free_slots - 50)`.
+- **Quantidade:** `free_slots_needed = max(0, required_free_slots - |own_run_live_ads|)`
+  e `archive_needed = max(0, live_count + free_slots_needed - 50)`.
   Com 0, a ação devolve o resultado sem arquivar, sem insights e sem POST.
+- **Anúncios do próprio run (`own_run_live_ads`):** anúncios vivos no
+  conjunto que são `ad_id` de jobs `create_new` do **mesmo** `run_id` e deste
+  conjunto (`resource_key = adset:<conjunto>:*`), em qualquer status do job.
+  Numa retomada depois do `stage_batch` (o run já criou os anúncios PAUSED e
+  o stage vai fazer replay sem criar nada) eles já ocupam as vagas pedidas e
+  são descontados de `required_free_slots`; sem isso a retomada arquivaria
+  anúncios antigos sem necessidade. Eles também nunca são candidatos (contam
+  em `excluded_run_targets`). Jobs de outros runs não descontam nada.
 - **Só `status` configurado `PAUSED`.** Nunca `ACTIVE`, mesmo com
   `effective_status` `ADSET_PAUSED` ou `CAMPAIGN_PAUSED`.
 - **Fora da lista** (cada anúncio cai num único balde, nesta ordem):
@@ -33,8 +42,11 @@ política decidida pelo dono em 15/12/2026.
 - **Ordem** dos elegíveis: (1) sem entrega (`spend = 0` e `impressions = 0`
   vitalícios) primeiro; (2) menor gasto vitalício; (3) mais antigo
   (`created_time` crescente); (4) menor `ad_id` numérico.
-- **Travas:** no máximo 5 arquivamentos por chamada (`max_archive` pode
-  baixar, nunca subir). Sem elegíveis suficientes, ou `archive_needed >
+- **Travas:** no máximo 5 arquivamentos por chamada (`max_archive` de 0 a
+  5; pode baixar, nunca subir). O limite do dono é **5 por execução** do
+  workflow, somando todos os conjuntos: o workflow (Plan Adset Capacity)
+  reparte o orçamento entre os conjuntos e manda o `max_archive` de cada um;
+  um conjunto com `max_archive = 0` só passa se não precisar arquivar. Sem elegíveis suficientes, ou `archive_needed >
   max_archive`, a ação falha fechada **antes de qualquer POST e antes dos
   insights**: `adset_capacity_insufficient_candidates` (409, permanente), com
   as contagens em `detail.capacity`.
@@ -59,7 +71,7 @@ arquivamento a operação também segura `ad:<ad_id>`.
 | `required_free_slots` | inteiro de 1 a 50 |
 | `exclude_ad_ids` | opcional, lista de até 50 IDs numéricos |
 | `policy` | obrigatório, exatamente `"paused_nodelivery_lowspend_oldest_v1"` |
-| `max_archive` | opcional, inteiro de 1 a 5 (padrão 5) |
+| `max_archive` | opcional, inteiro de 0 a 5 (padrão 5); 0 = sem orçamento nesta execução |
 
 ### Resposta de sucesso (200)
 
@@ -79,6 +91,8 @@ arquivamento a operação também segura `ad:<ad_id>`.
       "max_archive": 5,
       "live_count_before": 50,
       "required_free_slots": 1,
+      "own_run_live_ads": [],
+      "free_slots_needed": 1,
       "archive_needed": 1,
       "archived": [
         { "ad_id": "...", "name": "...", "created_time": "...", "effective_status_before": "PAUSED",
@@ -110,13 +124,14 @@ pedido é `operation_key_conflict` (409).
 | 400 | `adset_capacity_required_free_slots_invalid`, `adset_capacity_policy_invalid`, `adset_capacity_max_archive_invalid`, `adset_capacity_exclude_ad_ids_invalid`, `exclude_ad_id_invalid`, `adset_id_invalid` | permanent | pedido inválido; nada é lido na Graph |
 | 401/403 | `facebook_token_not_available`, `account_not_authorized_for_token` | auth | como nas demais ações |
 | 403 | `adset_not_authorized_for_token` | auth | conjunto fora do perfil do token; nada é lido na Graph |
-| 409 | `adset_capacity_insufficient_candidates` | permanent | elegíveis < necessário ou necessário > `max_archive`; `detail.capacity = {adset_id, limit, live_count, required_free_slots, archive_needed, max_archive, candidates}` |
+| 409 | `adset_capacity_insufficient_candidates` | permanent | elegíveis < necessário ou necessário > `max_archive` (inclusive `max_archive = 0`); `detail.capacity = {adset_id, limit, live_count, required_free_slots, own_run_live_ads, free_slots_needed, archive_needed, max_archive, candidates}` |
 | 409 | `adset_capacity_in_flight_unresolved` | permanent | há job não terminal de `create_new` neste conjunto sem `ad_id` no journal (não dá para saber qual anúncio está em voo) |
 | 409 | `adset_capacity_jobs_scan_limit`, `adset_capacity_page_limit` | permanent | mais de 500 jobs não terminais / mais de 10 páginas |
 | 409 | `adset_capacity_candidate_changed` | permanent | logo antes do POST: job não terminal de outra operação apareceu para o anúncio (`resource_key = ad:<id>` ou `result_json.ad_id`), ou o `readAd` mostrou outro conjunto, status ≠ `PAUSED`, revisão, ou `updated_time` diferente do da listagem |
 | 409 | `adset_capacity_reconciliation_required` | permanent | a mesma `operation_key` tem arquivamento de tentativa anterior com efeito desconhecido (job `archiving`/`reconciliation_required`) e o anúncio ainda não está `ARCHIVED`; nada é arquivado. `detail.capacity = {adset_id, unresolved_ad_ids, archived_ad_ids, archived}` |
 | 409 | `resource_locked:ad:<id>` | transient | outro run pegou o anúncio entre a classificação e o arquivamento |
 | 409 | `adset_capacity_not_reached` | transient | depois de arquivar, a recontagem ao vivo ainda não tem as vagas (alguém ocupou em paralelo); `detail.capacity = {adset_id, live_count_after, required_free_slots, archived_ad_ids, archived}` |
+| 502 | `adset_capacity_archive_unverified` | ambiguous | o POST de arquivamento falhou sem ser uma recusa conhecida (rede, timeout, 5xx, erro sem classificação) ou o journal falhou depois do POST aceito; job `reconciliation_required` com o `ad_id`, `detail.capacity.unconfirmed_ad_id`; o run vai para `reconciliation_required` |
 | 502 | `adset_capacity_archive_readback_mismatch` | ambiguous | o readback depois do POST não está `ARCHIVED`; o run vai para `reconciliation_required` |
 | 502 | `adset_capacity_archive_readback_failed` | ambiguous | o POST foi aceito, mas o readback falhou (qualquer erro, inclusive orçamento esgotado); o run vai para `reconciliation_required` e o job fica `reconciliation_required` com o `ad_id` |
 | 502 | `adset_capacity_insights_invalid` | permanent | linha de insights com número inválido |
@@ -125,12 +140,23 @@ pedido é `operation_key_conflict` (409).
 | 409 | `resource_locked:adset-capacity:<conta>:<conjunto>`, `operation_in_progress`, `run_already_terminal` | — | respostas já existentes do gateway (fora de `detail`) |
 
 **Ambiguidade:** só é ambígua a falha com um POST em aberto, isto é, entre
-o início do POST de arquivamento e o readback `ARCHIVED` confirmado
-(timeout/5xx do POST sem reconciliação, readback diferente de `ARCHIVED` ou
-readback que falhou). Leituras, locks e o journal antes do POST, inclusive o
-`readAd` de um candidato depois de outros já arquivados, nunca levam o run a
-`reconciliation_required`. Uma recusa conhecida da Meta no POST (4xx
-classificado) também não é ambígua: o job fica `failed`.
+o início do POST de arquivamento e o readback `ARCHIVED` confirmado. O POST
+vai direto pelo `graphRequest` (não por `updateAdWithReconciliation`, cuja
+leitura de reconciliação interna, se falhasse com erro classificado, faria
+um POST de efeito desconhecido sair como falha "conhecida" e o job virar
+`failed`). Só não é ambíguo, e o job fica `failed`, quando o efeito é
+conhecido: resposta 4xx da Meta ao próprio POST, já classificada e não
+ambígua, ou recusa do limitador antes do envio
+(`meta_graph_rate_wait_budget_exhausted`, `meta_graph_rate_state_unavailable`,
+`meta_graph_request_budget_exhausted`, `meta_graph_rate_reservation_expired`).
+Todo o resto (rede, timeout, 5xx, erro sem classificação) vira
+`adset_capacity_archive_unverified`: job `reconciliation_required` com o
+`ad_id`, `unconfirmed_ad_id` em `detail.capacity`, e a retomada da mesma
+`operation_key` confere o anúncio (`resolvePreviousAttempt`) antes de
+qualquer outro POST. Readback diferente de `ARCHIVED` ou que falhou também é
+ambíguo. Leituras, locks e o journal antes do POST, inclusive o `readAd` de
+um candidato depois de outros já arquivados, nunca levam o run a
+`reconciliation_required`.
 
 **O que já saiu é sempre informado:** qualquer falha depois de pelo menos um
 arquivamento confirmado (ou com um POST em aberto) traz em `detail.capacity`
@@ -160,7 +186,9 @@ outra operação continua prendendo o anúncio.
 2a. Resolver arquivamentos não terminais da mesma `operation_key` (§2, "Falha no meio e retomada").
 3. Listar ao vivo `GET /<adset>/ads?fields=id,name,status,effective_status,created_time,updated_time&effective_status=[todos menos ARCHIVED/DELETED]&limit=100`,
    seguindo `paging.next` (só host e versão da Graph, até 10 páginas).
-4. Calcular `archive_needed`; com 0, devolver.
+4. Ler no journal os `create_new` do próprio run neste conjunto
+   (`own_run_live_ads`), calcular `free_slots_needed` e `archive_needed`; com
+   0, devolver.
 5. Classificar (journal de jobs e locks no D1) e falhar fechado se faltar candidato.
 6. Ler insights vitalícios dos elegíveis: `GET act_<conta>/insights?level=ad&fields=ad_id,spend,impressions&date_preset=maximum&filtering=[ad.id IN ...]`
    (blocos de 50). Usa o `graphRequest` normal (sem a guarda
@@ -174,7 +202,7 @@ outra operação continua prendendo o anúncio.
    `result_json.ad_id = <id>` → `adset_capacity_candidate_changed`); `readAd`
    exigindo o mesmo conjunto, `PAUSED`, fora de revisão e o mesmo
    `updated_time` da listagem; job `archive_for_capacity` como `archiving`;
-   `updateAdWithReconciliation(..., {status: 'ARCHIVED'})` pelo limitador;
+   `POST /<ad> {status: 'ARCHIVED'}` direto pelo `graphRequest` (limitador);
    `readAd` exigindo `ARCHIVED`; job `archived`.
 9. Recontar ao vivo (IDs com readback `ARCHIVED` confirmado não contam, mesmo
    que a listagem ainda os traga por atraso de propagação) e exigir
@@ -233,7 +261,37 @@ a ação (fail-closed, seguro, mas pode parar o objetivo):
   desta versão pela compensação) → `adset_capacity_in_flight_unresolved` em
   toda chamada;
 - mais de 500 jobs `ad:%`/`adset:<conjunto>:%` não terminais →
-  `adset_capacity_jobs_scan_limit`.
+  `adset_capacity_jobs_scan_limit`;
+- status legado `paused` (abaixo).
+
+**Jobs legados com status `paused` (D1 de produção, leitura de 15/12/2026).**
+`paused` não está entre os terminais (`active`, `rolled_back`, `archived`,
+`failed`), então esses jobs contam como "em voo" para sempre e os anúncios
+deles ficam fora dos candidatos (`excluded_in_flight`). São 12 jobs de
+julho/2026, todos de runs `completed` (calibração e testes de publicação):
+
+| Anúncio | Conjunto | Jobs `paused` (run → `operation_key`) |
+|---|---|---|
+| `120247210328550157` | BSS `120238540710280157` | `map_ca7af35e64161411d8e80a07` → `ad:…:BarraShoppingSul:video_single` (create_new, 21/07); `map_bb89b84855b3d438783b9d2b` → `calibration.replace-ad.0.…`; `map_14ab172a541d9f47aa503bd0` → `calibration.rollback-ad.0.…`; `map_5acbdf5a1312a0935937ada7` → `calibration.restore-exact-ad.0.…` |
+| `120247210335430157` | NH `120238487337990157` | `map_ca7af35e64161411d8e80a07` → `ad:…:Novo_Hamburgo:video_single` (create_new, 21/07); `map_bb89b84855b3d438783b9d2b` → `calibration.replace-ad.1.…`; `map_14ab172a541d9f47aa503bd0` → `calibration.rollback-ad.1.…`; `map_5acbdf5a1312a0935937ada7` → `calibration.restore-exact-ad.1.…` |
+| `120247361835760157` | BSS | `map_3151e21a7ea76d92b9f0f6d3` → `ad:…:BarraShoppingSul:carousel` (create_new, 27/07) |
+| `120247361837200157` | NH | `map_3151e21a7ea76d92b9f0f6d3` → `ad:…:Novo_Hamburgo:carousel` (create_new, 27/07) |
+| `120247362151010157` | BSS | `map_7c267c609bf9198225991f5e` → `ad:…:BarraShoppingSul:carousel` (create_new, 27/07) |
+| `120247362151520157` | NH | `map_7c267c609bf9198225991f5e` → `ad:…:Novo_Hamburgo:carousel` (create_new, 27/07) |
+
+A semântica fica como está (fail-closed: na dúvida o anúncio não é
+arquivado). Liberar esses 6 anúncios para a política é **decisão futura do
+dono**; se ele decidir, o caminho é o do passo 3 abaixo: confirmar ao vivo o
+estado de cada anúncio e gravar, nos 12 jobs, o status terminal coerente
+(`rolled_back` para os que ficaram pausados), com o registro no handoff.
+Conferência (só leitura):
+
+```sql
+SELECT j.run_id, j.operation_key, j.action, json_extract(j.result_json, '$.ad_id') AS ad_id,
+       j.created_at, r.status AS run_status
+  FROM meta_ads_publish_jobs j LEFT JOIN meta_ads_publish_runs r ON r.id = j.run_id
+ WHERE j.status = 'paused' ORDER BY j.created_at;
+```
 
 **Antes da promoção** (leitura no D1 de produção, sem escrita), contar:
 

@@ -211,6 +211,9 @@ class FakeMeta {
     this.onPost = null;
     // (adId, { posted }) => 'network' | 'error' | '' para falhar o GET do anúncio.
     this.failAdRead = null;
+    // (adId) => 'refuse' (400 da Meta, nada muda) | 'network' (cai antes de
+    // aplicar) | 'network_after' (aplica e a resposta se perde) | ''.
+    this.failPost = null;
     this.posted = new Set();
   }
 
@@ -257,12 +260,18 @@ class FakeMeta {
     }
     if (method === 'POST' && parts.length === 2) {
       const ad = this.ads.get(parts[1]);
+      const postMode = this.failPost ? this.failPost(parts[1]) : '';
+      if (postMode === 'refuse') {
+        return jsonResponse({ error: { code: 100, message: 'Invalid parameter', is_transient: false } }, 400);
+      }
+      if (postMode === 'network') throw new TypeError('network down');
       if (body?.status === 'ARCHIVED' && this.archiveSticks) {
         ad.status = 'ARCHIVED';
         ad.effective_status = 'ARCHIVED';
       }
       this.posted.add(parts[1]);
       if (this.onPost) await this.onPost(parts[1], this);
+      if (postMode === 'network_after') throw new TypeError('network down');
       return jsonResponse({ success: true });
     }
     return jsonResponse({ error: { code: 100, message: `unexpected ${method} ${parsed.pathname}` } }, 400);
@@ -437,7 +446,7 @@ test('needed=1 archives exactly the first ad by policy: no delivery, then oldest
 
 test('policy order: no delivery (oldest first), then lowest spend, then oldest, then ad id', () => {
   const actions = createAdsetCapacityActions(Object.fromEntries([
-    'resolveGraphAuth', 'graphRequest', 'graphUrl', 'validatePagingUrl', 'readAd', 'updateAdWithReconciliation',
+    'resolveGraphAuth', 'graphRequest', 'graphUrl', 'validatePagingUrl', 'readAd',
     'upsertJob', 'updateJobStatus', 'acquireLocks', 'sanitizeGraphValue', 'normalizeNumericId', 'failure', 'dbFirst', 'dbAll',
   ].map((name) => [name, () => {}])));
   const created = (days) => NOW - days * DAY;
@@ -534,6 +543,8 @@ test('insufficient candidates fail closed with 409, counts and no Meta mutation'
     limit: 50,
     live_count: 50,
     required_free_slots: 2,
+    own_run_live_ads: [],
+    free_slots_needed: 2,
     archive_needed: 2,
     max_archive: 5,
     candidates: {
@@ -564,9 +575,29 @@ test('needed above max_archive fails closed even with enough eligible ads', with
   const lower = await ensure({ required_free_slots: 3, max_archive: 2 }, { meta });
   assert.equal(lower.status, 409);
   assert.equal(lower.body.detail.capacity.max_archive, 2);
-  const invalid = await ensure({ required_free_slots: 1, max_archive: 6 }, { meta });
-  assert.equal(invalid.status, 400);
-  assert.equal(invalid.body.detail.message, 'adset_capacity_max_archive_invalid');
+  for (const bad of [6, -1, 1.5, 'x']) {
+    const invalid = await ensure({ required_free_slots: 1, max_archive: bad }, { meta });
+    assert.equal(invalid.status, 400, String(bad));
+    assert.equal(invalid.body.detail.message, 'adset_capacity_max_archive_invalid');
+  }
+}));
+
+test('max_archive 0 (no budget left in this execution) passes without archiving and fails closed when it would need to', withClock(async () => {
+  // Com vaga: nada a arquivar, orçamento 0 basta.
+  const roomy = new FakeMeta({ ads: [...activeAds(40), ad('720001')] });
+  const fine = await ensure({ required_free_slots: 2, max_archive: 0 }, { meta: roomy });
+  assert.equal(fine.status, 200, JSON.stringify(fine.body));
+  assert.equal(fine.body.operation.result.archive_needed, 0);
+  assert.equal(fine.body.operation.result.max_archive, 0);
+  // Cheio: precisaria arquivar, mas o conjunto ficou sem orçamento.
+  const meta = new FakeMeta(policyFixture());
+  const { status, body, calls } = await ensure({ required_free_slots: 1, max_archive: 0 }, { meta });
+  assert.equal(status, 409);
+  assert.equal(body.detail.message, 'adset_capacity_insufficient_candidates');
+  assert.equal(body.detail.capacity.max_archive, 0);
+  assert.equal(body.detail.capacity.archive_needed, 1);
+  assert.equal(calls.filter((call) => call.method === 'POST').length, 0);
+  assert.equal(calls.some((call) => call.path.endsWith('/insights')), false);
 }));
 
 test('readback that is not ARCHIVED is ambiguous and sends the run to reconciliation', withClock(async () => {
@@ -944,4 +975,221 @@ test('a retry of the same operation after a partial failure reports earlier arch
   assert.deepEqual(capped.body.detail.capacity.archived_ad_ids, ['310001', '310002', '310003', '310004', '310005']);
   assert.equal(capped.body.detail.capacity.max_archive_remaining, 0);
   assert.equal(capped.calls.filter((call) => call.method === 'POST').length, 0);
+}));
+
+// Retomada depois do stage_batch: o run já criou (PAUSED) os anúncios dele no
+// conjunto; o stage vai fazer replay e não cria nada. As vagas pedidas já
+// estão ocupadas por eles e não podem virar arquivamento de anúncios antigos.
+function resumeAfterStageFixture() {
+  const own = [ad('600001', { ageDays: 0 }), ad('600002', { ageDays: 0 })];
+  const old = ['610001', '610002', '610003', '610004'].map((id, index) => ad(id, { ageDays: 60 + index }));
+  return { ads: [...activeAds(44), ...own, ...old], own, old };
+}
+function addOwnRunCreates(db, ids, statuses = ['staged', 'staged']) {
+  ids.forEach((id, index) => db.addJob({
+    operation_key: `ad:map_capacity:G:${index}`, run_id: 'map_capacity', action: 'create_new',
+    resource_key: `adset:${ADSET_ID}:name:own${index}`, status: statuses[index] || 'staged',
+    result_json: JSON.stringify({ ad_id: id, created_new: true }),
+  }));
+}
+
+test('resume after stage_batch: own-run live ads fill the requested slots and nothing old is archived', withClock(async () => {
+  const db = new CapacityDb();
+  const fixture = resumeAfterStageFixture();
+  // Qualquer status do job conta (staged, reconciliation_required com ad_id).
+  addOwnRunCreates(db, fixture.own.map((entry) => entry.id), ['staged', 'reconciliation_required']);
+  // Job de OUTRO run com ad_id de um anúncio vivo não é descontado.
+  db.addJob({
+    operation_key: 'ad:map_other:G:0', run_id: 'map_other', action: 'create_new',
+    resource_key: `adset:${ADSET_ID}:name:other`, status: 'active', result_json: JSON.stringify({ ad_id: '610001' }),
+  });
+  const meta = new FakeMeta({ ads: fixture.ads });
+  const { status, body, calls } = await ensure({ required_free_slots: 2 }, { db, meta });
+  assert.equal(status, 200, JSON.stringify(body));
+  const result = body.operation.result;
+  assert.equal(result.live_count_before, 50);
+  assert.equal(result.required_free_slots, 2);
+  assert.deepEqual(result.own_run_live_ads, ['600001', '600002']);
+  assert.equal(result.free_slots_needed, 0);
+  assert.equal(result.archive_needed, 0);
+  assert.deepEqual(result.archived, []);
+  assert.equal(calls.filter((call) => call.method === 'POST').length, 0);
+  assert.equal(calls.some((call) => call.path.endsWith('/insights')), false);
+  for (const entry of fixture.old) assert.equal(meta.ads.get(entry.id).status, 'PAUSED');
+}));
+
+test('resume after stage_batch with one more create: archives only the missing slot, never the own-run ads', withClock(async () => {
+  const db = new CapacityDb();
+  const fixture = resumeAfterStageFixture();
+  addOwnRunCreates(db, fixture.own.map((entry) => entry.id), ['active', 'active']);
+  // Os do próprio run, mesmo PAUSED e antigos, nunca são candidatos.
+  for (const entry of fixture.own) Object.assign(meta0(fixture, entry.id), { created_time: graphTime(NOW - 90 * DAY), updated_time: graphTime(NOW - 90 * DAY) });
+  const meta = new FakeMeta({ ads: fixture.ads });
+  const { status, body, calls } = await ensure({ required_free_slots: 3 }, { db, meta });
+  assert.equal(status, 200, JSON.stringify(body));
+  const result = body.operation.result;
+  assert.deepEqual(result.own_run_live_ads, ['600001', '600002']);
+  assert.equal(result.free_slots_needed, 1);
+  assert.equal(result.archive_needed, 1);
+  assert.deepEqual(result.archived.map((entry) => entry.ad_id), ['610004']);
+  assert.equal(result.candidates.excluded_run_targets, 2);
+  assert.equal(result.live_count_after, 49);
+  assert.deepEqual(calls.filter((call) => call.method === 'POST').map((call) => call.path), ['/v25.0/610004']);
+}));
+
+function meta0(fixture, id) { return fixture.ads.find((entry) => entry.id === id); }
+
+test('a Meta 4xx refusal of the archive POST is a known failure: job failed, run keeps going', withClock(async () => {
+  const meta = new FakeMeta(policyFixture());
+  meta.failPost = (adId) => (adId === '300002' ? 'refuse' : '');
+  const { status, body, db } = await ensure({ required_free_slots: 1 }, { meta });
+  assert.equal(status, 400, JSON.stringify(body));
+  assert.equal(body.detail.ambiguous, false);
+  assert.equal(db.run.status, 'processing');
+  assert.equal(db.jobs.get(`${db.operations[0].operation_key}:archive:300002`).status, 'failed');
+  assert.equal(body.detail.capacity, undefined);
+}));
+
+test('POST lost on the network with a failing readback stays ambiguous and the retry confirms it without a second POST', withClock(async () => {
+  const db = new CapacityDb();
+  const meta = new FakeMeta(policyFixture());
+  const key = 'capacity-network-0001';
+  // O POST pega na Meta, mas a resposta se perde; a leitura seguinte dá 400.
+  meta.failPost = (adId) => (adId === '300002' ? 'network_after' : '');
+  meta.failAdRead = (adId, { posted }) => (adId === '300002' && posted ? 'error' : '');
+  const first = await ensure({ required_free_slots: 1 }, { db, meta, operationKey: key });
+  assert.equal(first.status, 502, JSON.stringify(first.body));
+  assert.equal(first.body.detail.message, 'adset_capacity_archive_unverified');
+  assert.equal(first.body.detail.ambiguous, true);
+  assert.equal(first.body.detail.capacity.unconfirmed_ad_id, '300002');
+  assert.equal(db.run.status, 'reconciliation_required');
+  const job = db.jobs.get(`${key}:archive:300002`);
+  assert.equal(job.status, 'reconciliation_required');
+  assert.equal(JSON.parse(job.result_json).ad_id, '300002');
+  // O POST foi direto, sem leitura de reconciliação embutida entre ele e o erro.
+  assert.equal(first.calls.filter((call) => call.method === 'POST').length, 1);
+
+  meta.failPost = null;
+  meta.failAdRead = null;
+  db.run = { ...db.run, status: 'processing' };
+  const second = await ensure({ required_free_slots: 1 }, { db, meta, operationKey: key });
+  assert.equal(second.status, 200, JSON.stringify(second.body));
+  assert.deepEqual(second.body.operation.result.archived.map((entry) => entry.ad_id), ['300002']);
+  assert.equal(second.body.operation.result.archived[0].resolved_after_previous_attempt, true);
+  assert.equal(second.calls.filter((call) => call.method === 'POST').length, 0);
+  assert.equal(db.jobs.get(`${key}:archive:300002`).status, 'archived');
+}));
+
+// Harness com as dependências injetadas direto (sem o gateway): permite que
+// as primitivas lancem Error simples, sem a classificação do graphRequest.
+function directHarness(fixture, { onGraph } = {}) {
+  const meta = new FakeMeta(fixture);
+  const jobs = new Map();
+  const failure = (message, extra = {}) => Object.assign(new Error(message), {
+    classification: 'permanent', retryable: false, ambiguous: false, http_status: 400, ...extra,
+  });
+  const counters = { listing: 0, post: 0 };
+  const graphRequest = async (url, init) => {
+    const parsed = new URL(url);
+    const isListing = parsed.pathname.endsWith('/ads');
+    if (isListing) counters.listing += 1;
+    if ((init.method || 'GET') === 'POST') counters.post += 1;
+    if (onGraph) await onGraph({ url: parsed, init, counters, meta });
+    const response = await meta.fetch(url, init);
+    const body = await response.json();
+    if (!response.ok) throw failure(body.error.message, { http_status: response.status, code: body.error.code });
+    return { body, status: response.status };
+  };
+  const graphUrl = (version, pathName, params = {}) => {
+    const target = new URL(`https://graph.facebook.com/${version}/${pathName}`);
+    for (const [name, value] of Object.entries(params)) target.searchParams.set(name, value);
+    return target.toString();
+  };
+  const deps = {
+    resolveGraphAuth: async () => ({ tokenId: 'facebook_fixture', accountId: ACCOUNT_ID, apiVersion: 'v25.0' }),
+    graphRequest,
+    graphUrl,
+    validatePagingUrl: (next) => (next ? String(next) : null),
+    readAd: async (auth, adId) => (await graphRequest(graphUrl(auth.apiVersion, adId, { fields: 'id' }), { method: 'GET' })).body,
+    upsertJob: async (_env, runId, record, status) => {
+      jobs.set(record.operation_key, { run_id: runId, operation_key: record.operation_key, resource_key: record.resource_key, action: record.action, status, result_json: JSON.stringify(record) });
+    },
+    updateJobStatus: async (_env, operationKey, status, result) => {
+      const job = jobs.get(operationKey);
+      if (job) Object.assign(job, { status, result_json: JSON.stringify(result) });
+    },
+    acquireLocks: async () => {},
+    sanitizeGraphValue: (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value))),
+    normalizeNumericId: (value, name) => {
+      const textValue = String(value ?? '').trim();
+      if (!/^\d{5,30}$/.test(textValue)) throw failure(`${name}_invalid`);
+      return textValue;
+    },
+    failure,
+    dbFirst: async (_env, sql) => (sql.includes('credential_tokens') ? new CapacityDb().credential : null),
+    dbAll: async (_env, sql) => (sql.includes('meta_ads_publish_jobs') ? [...jobs.values()].map((job) => ({ ...job })) : []),
+  };
+  const actions = createAdsetCapacityActions(deps);
+  const run = (body = {}) => actions.ensureAdsetCapacity({
+    action: 'ensure_adset_capacity', token_id: 'facebook_fixture', account_id: ACCOUNT_ID, api_version: 'v25.0',
+    adset_id: ADSET_ID, required_free_slots: 1, policy: ADSET_CAPACITY_POLICY, max_archive: 5, ...body,
+  }, { env: {}, runId: 'map_capacity', operationKey: 'capacity-direct-0001' });
+  return { meta, jobs, counters, run };
+}
+
+test('the archive POST throwing a plain Error is ambiguous (archive_unverified) with the ad in reconciliation', withClock(async () => {
+  const harness = directHarness(policyFixture(), {
+    onGraph: ({ init }) => {
+      if ((init.method || 'GET') === 'POST') throw new Error('socket hang up');
+    },
+  });
+  await assert.rejects(harness.run(), (error) => {
+    assert.equal(error.message, 'adset_capacity_archive_unverified');
+    assert.equal(error.ambiguous, true);
+    assert.equal(error.classification, 'ambiguous');
+    assert.equal(error.capacity.unconfirmed_ad_id, '300002');
+    assert.deepEqual(error.capacity.archived_ad_ids, []);
+    return true;
+  });
+  const job = harness.jobs.get('capacity-direct-0001:archive:300002');
+  assert.equal(job.status, 'reconciliation_required');
+  assert.equal(JSON.parse(job.result_json).ad_id, '300002');
+  assert.equal(harness.counters.post, 1);
+}));
+
+test('a limiter refusal before the POST is sent is a known failure, not a reconciliation', withClock(async () => {
+  const harness = directHarness(policyFixture(), {
+    onGraph: ({ init }) => {
+      if ((init.method || 'GET') === 'POST') {
+        throw Object.assign(new Error('meta_graph_rate_wait_budget_exhausted'), {
+          classification: 'transient', retryable: true, ambiguous: false, http_status: 503,
+        });
+      }
+    },
+  });
+  await assert.rejects(harness.run(), (error) => {
+    assert.equal(error.message, 'meta_graph_rate_wait_budget_exhausted');
+    assert.equal(error.ambiguous, false);
+    assert.equal(error.capacity, undefined);
+    return true;
+  });
+  assert.equal(harness.jobs.get('capacity-direct-0001:archive:300002').status, 'failed');
+}));
+
+test('the final listing throwing a plain Error after archiving is read_failed and reports what was archived', withClock(async () => {
+  const harness = directHarness(policyFixture(), {
+    onGraph: ({ url, counters }) => {
+      if (url.pathname.endsWith('/ads') && counters.listing === 2) throw new Error('boom');
+    },
+  });
+  await assert.rejects(harness.run({ required_free_slots: 2 }), (error) => {
+    assert.equal(error.message, 'adset_capacity_read_failed');
+    assert.equal(error.ambiguous, false);
+    assert.deepEqual(error.capacity.archived_ad_ids, ['300002', '300001']);
+    assert.deepEqual(error.capacity.archived.map((entry) => entry.name), ['Fixture 300002', 'Fixture 300001']);
+    assert.equal(error.capacity.unconfirmed_ad_id, undefined);
+    return true;
+  });
+  assert.equal(harness.jobs.get('capacity-direct-0001:archive:300002').status, 'archived');
+  assert.equal(harness.jobs.get('capacity-direct-0001:archive:300001').status, 'archived');
 }));

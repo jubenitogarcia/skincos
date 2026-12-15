@@ -683,7 +683,8 @@ function readActions() {
 }
 
 // Capacidade do conjunto: mesma injeção, com o limitador de mutações,
-// readAd, reconciliação de update e o journal de jobs/locks do gateway.
+// readAd e o journal de jobs/locks do gateway. O POST de arquivamento vai
+// direto pelo graphRequest (sem updateAdWithReconciliation).
 let adsetCapacityActions;
 function capacityActions() {
   if (!adsetCapacityActions) {
@@ -693,7 +694,6 @@ function capacityActions() {
       graphUrl,
       validatePagingUrl,
       readAd,
-      updateAdWithReconciliation,
       upsertJob,
       updateJobStatus,
       acquireLocks,
