@@ -1,0 +1,223 @@
+# Token Vault — capacidade do conjunto (`adset_capacity_archive_v1`)
+
+Ação `ensure_adset_capacity` do gateway `/v1/meta-ads-publish`. Fonte:
+[`src/meta-ads-adset-capacity.js`](src/meta-ads-adset-capacity.js), ligada a
+`src/meta-ads-publish.js` por injeção (mesmo padrão das leituras). Testes:
+[`tests/meta-ads-adset-capacity.test.js`](tests/meta-ads-adset-capacity.test.js).
+
+A Meta recusa anúncio novo num conjunto com 50 anúncios não arquivados. A
+ação libera só as vagas que faltam, arquivando anúncios `PAUSED` pela
+política decidida pelo dono em 15/12/2026.
+
+## 1. Política (decisão de 15/12/2026)
+
+- **Quantidade:** `archive_needed = max(0, live_count + required_free_slots - 50)`.
+  Com 0, a ação devolve o resultado sem arquivar, sem insights e sem POST.
+- **Só `status` configurado `PAUSED`.** Nunca `ACTIVE`, mesmo com
+  `effective_status` `ADSET_PAUSED` ou `CAMPAIGN_PAUSED`.
+- **Fora da lista** (cada anúncio cai num único balde, nesta ordem):
+  1. `excluded_active`: `status` diferente de `PAUSED`;
+  2. `excluded_review`: `effective_status` `PENDING_REVIEW`, `IN_PROCESS` ou `PREAPPROVED`;
+  3. `excluded_run_targets`: IDs em `exclude_ad_ids` (alvos de `replace_existing` do próprio run);
+  4. `excluded_in_flight`: anúncio com job não terminal em
+     `meta_ads_publish_jobs` de qualquer run (`resource_key = ad:<id>` ou
+     `result_json.ad_id`), ou com lock `ad:<id>` vigente de outro run.
+     Terminais: `active`, `rolled_back`, `archived`, `failed`; qualquer
+     outro status, inclusive desconhecido, prende o anúncio;
+  5. `excluded_protected`: IDs em `metadata.meta_ads_publish.adset_capacity.protected_ad_ids`
+     do token. Opcional; ausente ou vazio é o padrão (a decisão é não ter protegidos);
+  6. `excluded_recent`: `created_time` há menos de 7 dias (data ilegível conta como recente).
+- **Ordem** dos elegíveis: (1) sem entrega (`spend = 0` e `impressions = 0`
+  vitalícios) primeiro; (2) menor gasto vitalício; (3) mais antigo
+  (`created_time` crescente); (4) menor `ad_id` numérico.
+- **Travas:** no máximo 5 arquivamentos por chamada (`max_archive` pode
+  baixar, nunca subir). Sem elegíveis suficientes, ou `archive_needed >
+  max_archive`, a ação falha fechada **antes de qualquer POST e antes dos
+  insights**: `adset_capacity_insufficient_candidates` (409, permanente), com
+  as contagens em `detail.capacity`.
+
+## 2. Contrato
+
+`POST /v1/meta-ads-publish/runs/:run_id/operations` (mesmo bearer, journal,
+auditoria `meta_ads_publish.ensure_adset_capacity` e idempotência por
+`operation_key` das demais ações). A ação entra em `MUTATING_ACTIONS` e em
+`ALLOWED_ACTIONS`. Lock de recurso: `adset-capacity:<account_id>:<adset_id>`
+(dois runs não reorganizam o mesmo conjunto ao mesmo tempo); durante cada
+arquivamento a operação também segura `ad:<ad_id>`.
+
+### Pedido
+
+| Campo | Regra |
+|---|---|
+| `action` | `"ensure_adset_capacity"` |
+| `operation_key` | obrigatório, padrão das demais ações (`[A-Za-z0-9_.:-]{8,200}`) |
+| `token_id`, `account_id`, `api_version` | como nas demais ações (conta = a do perfil do token) |
+| `adset_id` | numérico; precisa ser `adset_id` ou `carousel_native_adset_id` do perfil do token, senão 403 |
+| `required_free_slots` | inteiro de 1 a 50 |
+| `exclude_ad_ids` | opcional, lista de até 50 IDs numéricos |
+| `policy` | obrigatório, exatamente `"paused_nodelivery_lowspend_oldest_v1"` |
+| `max_archive` | opcional, inteiro de 1 a 5 (padrão 5) |
+
+### Resposta de sucesso (200)
+
+```json
+{
+  "ok": true,
+  "replayed": false,
+  "operation": {
+    "operation_key": "...",
+    "action": "ensure_adset_capacity",
+    "status": "completed",
+    "result": {
+      "policy_revision": "adset_capacity_archive_v1",
+      "policy": "paused_nodelivery_lowspend_oldest_v1",
+      "adset_id": "...",
+      "limit": 50,
+      "max_archive": 5,
+      "live_count_before": 50,
+      "required_free_slots": 1,
+      "archive_needed": 1,
+      "archived": [
+        { "ad_id": "...", "name": "...", "created_time": "...", "effective_status_before": "PAUSED",
+          "spend": 0, "impressions": 0, "rank": 1 }
+      ],
+      "live_count_after": 49,
+      "available_after": 1,
+      "candidates": {
+        "eligible": 6, "excluded_active": 44, "excluded_review": 0, "excluded_run_targets": 0,
+        "excluded_in_flight": 0, "excluded_protected": 0, "excluded_recent": 0
+      }
+    },
+    "...": "demais campos de serializeOperation (attempt_count, rate_usage, ...)"
+  },
+  "requestId": "..."
+}
+```
+
+Com `archive_needed = 0`, `archived` é `[]`, `live_count_after =
+live_count_before` e `candidates` é `null` (não há classificação). O
+`replay` da mesma `operation_key` com o mesmo pedido devolve o resultado
+salvo com `replayed: true`, sem chamar a Graph. A mesma chave com outro
+pedido é `operation_key_conflict` (409).
+
+### Erros (`ok: false`, `error: "meta_operation_failed"`, código em `detail.message`)
+
+| HTTP | `detail.message` | Classificação | Quando |
+|---|---|---|---|
+| 400 | `adset_capacity_required_free_slots_invalid`, `adset_capacity_policy_invalid`, `adset_capacity_max_archive_invalid`, `adset_capacity_exclude_ad_ids_invalid`, `exclude_ad_id_invalid`, `adset_id_invalid` | permanent | pedido inválido; nada é lido na Graph |
+| 401/403 | `facebook_token_not_available`, `account_not_authorized_for_token` | auth | como nas demais ações |
+| 403 | `adset_not_authorized_for_token` | auth | conjunto fora do perfil do token; nada é lido na Graph |
+| 409 | `adset_capacity_insufficient_candidates` | permanent | elegíveis < necessário ou necessário > `max_archive`; `detail.capacity = {adset_id, limit, live_count, required_free_slots, archive_needed, max_archive, candidates}` |
+| 409 | `adset_capacity_in_flight_unresolved` | permanent | há job não terminal de `create_new` neste conjunto sem `ad_id` no journal (não dá para saber qual anúncio está em voo) |
+| 409 | `adset_capacity_jobs_scan_limit`, `adset_capacity_page_limit` | permanent | mais de 500 jobs não terminais / mais de 10 páginas |
+| 409 | `adset_capacity_candidate_changed` | permanent | o `readAd` antes do POST mostrou outro conjunto, status ≠ `PAUSED` ou revisão |
+| 409 | `resource_locked:ad:<id>` | transient | outro run pegou o anúncio entre a classificação e o arquivamento |
+| 409 | `adset_capacity_not_reached` | transient | depois de arquivar, a recontagem ao vivo ainda não tem as vagas (alguém ocupou em paralelo); `detail.capacity = {adset_id, live_count_after, required_free_slots, archived_ad_ids}` |
+| 502 | `adset_capacity_archive_readback_mismatch` | ambiguous | o readback depois do POST não está `ARCHIVED`; o run vai para `reconciliation_required` |
+| 502 | `adset_capacity_insights_invalid` | permanent | linha de insights com número inválido |
+| 502 | `adset_capacity_read_failed` | transient | falha de leitura sem classificação antes do primeiro POST |
+| 503 | `meta_graph_rate_wait_budget_exhausted` e demais do limitador | transient | orçamento de 300 s da operação esgotado na fila de POSTs |
+| 409 | `resource_locked:adset-capacity:<conta>:<conjunto>`, `operation_in_progress`, `run_already_terminal` | — | respostas já existentes do gateway (fora de `detail`) |
+
+**Ambiguidade:** antes do primeiro POST nenhuma falha é ambígua (a ação tira
+a marca de ambígua de erros de leitura), então o run nunca vai para
+`reconciliation_required` por uma leitura. Depois do primeiro POST valem as
+regras do gateway (timeout/5xx de POST → reconciliação por `readAd`).
+
+**Falha no meio:** cada arquivamento confirmado já está no journal (job
+`archive_for_capacity`, `status = archived`, `previous_state` com o estado
+anterior). Repetir a operação com a **mesma** `operation_key` (status
+`failed`) recalcula a partir do estado ao vivo e arquiva só o que ainda
+falta; não arquiva de novo o que já saiu da contagem.
+
+## 3. Passos por chamada
+
+1. Validar o pedido; autenticar o token (conta do perfil).
+2. Conferir `adset_id` contra `adset_id`/`carousel_native_adset_id` do perfil.
+3. Listar ao vivo `GET /<adset>/ads?fields=id,name,status,effective_status,created_time,updated_time&effective_status=[todos menos ARCHIVED/DELETED]&limit=100`,
+   seguindo `paging.next` (só host e versão da Graph, até 10 páginas).
+4. Calcular `archive_needed`; com 0, devolver.
+5. Classificar (journal de jobs e locks no D1) e falhar fechado se faltar candidato.
+6. Ler insights vitalícios dos elegíveis: `GET act_<conta>/insights?level=ad&fields=ad_id,spend,impressions&date_preset=maximum&filtering=[ad.id IN ...]`
+   (blocos de 50). Usa o `graphRequest` normal (sem a guarda
+   `meta_ads_read_publish_in_progress` das leituras históricas, porque roda
+   dentro do run, logo depois de POSTs do próprio limitador). Anúncio sem
+   linha = `spend 0`, `impressions 0`. `date_preset=maximum` cobre 37 meses,
+   o teto da Graph para "vitalício".
+7. Ordenar pela política e pegar exatamente `archive_needed`.
+8. Para cada um: lock `ad:<id>`; `readAd` exigindo o mesmo conjunto, `PAUSED`
+   e fora de revisão; job `archive_for_capacity` como `archiving`;
+   `updateAdWithReconciliation(..., {status: 'ARCHIVED'})` pelo limitador;
+   `readAd` exigindo `ARCHIVED`; job `archived`.
+9. Recontar ao vivo (IDs com readback `ARCHIVED` confirmado não contam, mesmo
+   que a listagem ainda os traga por atraso de propagação) e exigir
+   `available_after >= required_free_slots`.
+
+## 4. Tempo: 5 arquivamentos cabem no limitador
+
+- O limitador de mutações serializa os POSTs da conta com 35 s entre a
+  resposta de um e o início do próximo, e recusa reservar um POST quando
+  faltam 95 s ou menos para o fim do orçamento da operação (300 s contados
+  da primeira chamada à Graph).
+- Cinco arquivamentos = 5 POSTs: no pior caso comum, 35 s de espera inicial
+  (POST anterior da conta) + 4 × 35 s = **175 s** até o último POST, abaixo
+  do corte de 205 s, e a operação termina perto de 180 s, dentro dos 330 s do
+  nó HTTP do n8n. O teste `five archives fit the operation budget...` mede
+  isso com relógio virtual.
+- Se a conta estiver mais ocupada (outro run postando, throttle 613 com
+  espera extra), a operação pode parar em `meta_graph_rate_wait_budget_exhausted`
+  (503, transitório, não ambíguo) depois de arquivar parte. O chamador deve
+  repetir a **mesma** `operation_key`; a recontagem garante que só o restante
+  é arquivado.
+- Se o n8n cortar a conexão antes do fim (330 s), a operação fica
+  `in_progress` e o reenvio recebe `operation_in_progress` (409), como em
+  todas as ações; o lock vence em 30 min.
+
+## 5. O que não muda
+
+- `WORKFLOW_CONTRACT_REVISION` continua `meta_destination_contract_v18_live_campaign_cta`.
+- `GET /config` ganha só a chave `capabilities.adset_capacity`
+  (`{revision, actions, policies, limit, max_archive, min_age_days}`); as
+  chaves que o workflow confere (`workflow_contract_revision`, `video_upload`)
+  e `read_only` ficam iguais.
+- Nenhuma migration: usa `meta_ads_publish_jobs`, `meta_ads_publish_locks` e
+  `meta_ads_publish_operations` que já existem.
+- `src/index.js` (Token Manager, `/v1/token-metadata`, admin),
+  `src/social-publish.js` (Livia) e `src/compat-entry.js` não mudam.
+- `normalizeFailure` só acrescenta `capacity` quando o erro a traz; nas
+  demais ações a chave nem aparece.
+
+Diferenças de bundle esperadas: `scripts/meta-ads-adset-capacity-v1.allow`
+(em relação ao branch `codex/token-vault-meta-ads-leitura-prod`). Para
+comparar com a fonte de produção, use as duas listas:
+`--allow-file scripts/meta-ads-read-v1.allow --allow-file scripts/meta-ads-adset-capacity-v1.allow`.
+
+## 6. Promoção e rollback
+
+Mesmo caminho único de [META_ADS_READ.md §2.7](META_ADS_READ.md) — este
+branch empilha sobre `codex/token-vault-meta-ads-leitura-prod`, então
+promovê-lo leva também as leituras históricas. Nunca promover a `main` (v20).
+
+1. `wrangler deployments status --name skincos-token-vault` → `<VERSAO_ATUAL>`.
+2. Conferir o bundle atual (§2.7 passo 2) e bindings/variáveis (passo 3).
+3. `wrangler deploy --dry-run --outdir <dir>` e
+   `node scripts/compare-worker-bundle.mjs --esbuild <esbuild> --deployed <bundle> --allow-file scripts/meta-ads-read-v1.allow --allow-file scripts/meta-ads-adset-capacity-v1.allow`
+   → `SÓ AS DIFERENÇAS ESPERADAS`.
+4. `wrangler versions upload` → `<VERSAO_NOVA>`.
+5. `wrangler versions deploy <VERSAO_ATUAL>@100% <VERSAO_NOVA>@0% -y`.
+6. Com `Cloudflare-Workers-Version-Overrides: skincos-token-vault="<VERSAO_NOVA>"`:
+   `GET /v1/meta-ads-publish/config` com o mesmo status, v18, as mesmas
+   chaves e mais `read_only` e `adset_capacity`; `GET /health` responde.
+   Sem o header, nada novo.
+7. `wrangler versions deploy <VERSAO_NOVA>@100% -y`.
+8. Aceite: preflight do Meta Ads – Publish verde; preflight de token da Livia
+   verde; Token Manager lê `/v1/token-metadata`. **Não** chamar
+   `ensure_adset_capacity` no aceite sem aprovação do dono (ela arquiva
+   anúncios reais).
+
+Rollback: `wrangler versions deploy <VERSAO_ATUAL>@100% -y` (ou
+`wrangler rollback <VERSAO_ATUAL>`). Os jobs `archive_for_capacity` e os
+locks gravados pela ação são inertes para a versão anterior. Anúncios já
+arquivados continuam arquivados (o arquivamento não é desfeito pelo
+rollback do Worker); o `previous_state` de cada job registra o estado
+anterior.

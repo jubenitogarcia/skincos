@@ -53,3 +53,7 @@ limitador de mutações da Graph) e acrescenta as leituras históricas somente
 `GET` do Meta Ads, anunciadas em `capabilities.read_only`. Contrato, análise
 de impacto, promoção e rollback: [META_ADS_READ.md](META_ADS_READ.md).
 `scripts/compare-worker-bundle.mjs` compara o bundle local com o implantado.
+
+A ação `ensure_adset_capacity` (arquivamento de anúncios `PAUSED` quando o
+conjunto chega a 50 não arquivados), anunciada em `capabilities.adset_capacity`,
+está descrita em [META_ADS_ADSET_CAPACITY.md](META_ADS_ADSET_CAPACITY.md).

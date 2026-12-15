@@ -4,6 +4,13 @@ import {
   isMetaAdsReadRequest,
   metaAdsReadCapabilities,
 } from './meta-ads-read.js';
+import {
+  ADSET_CAPACITY_ACTIONS,
+  adsetCapacityCapabilities,
+  adsetCapacityResourceKeys,
+  createAdsetCapacityActions,
+  isAdsetCapacityAction,
+} from './meta-ads-adset-capacity.js';
 
 const PREFIX = '/v1/meta-ads-publish';
 const GRAPH_ORIGIN = 'https://graph.facebook.com';
@@ -122,6 +129,8 @@ const MUTATING_ACTIONS = new Set([
   'stage_batch',
   'activate_batch',
   'rollback_batch',
+  // Arquivamento por capacidade do conjunto; ver meta-ads-adset-capacity.js.
+  ...ADSET_CAPACITY_ACTIONS,
 ]);
 const ALLOWED_ACTIONS = new Set([
   'list_ads',
@@ -140,6 +149,8 @@ const ALLOWED_ACTIONS = new Set([
   'rollback_batch',
   // Leituras históricas aditivas (somente Graph GET); ver meta-ads-read.js.
   ...META_ADS_READ_NEW_ACTIONS,
+  // Ação nova e aditiva; ver meta-ads-adset-capacity.js.
+  ...ADSET_CAPACITY_ACTIONS,
 ]);
 
 const AD_INVENTORY_FIELDS = [
@@ -363,6 +374,8 @@ async function getConfig(env, requestId) {
       // Chave aditiva e independente do contrato do workflow: anuncia as
       // leituras históricas (somente GET) sem alterar as chaves acima.
       read_only: metaAdsReadCapabilities(),
+      // Chave aditiva: arquivamento por capacidade do conjunto (50 anúncios).
+      adset_capacity: adsetCapacityCapabilities(),
     },
     secrets_exposed: false,
     requestId,
@@ -669,10 +682,36 @@ function readActions() {
   return metaAdsReadActions;
 }
 
+// Capacidade do conjunto: mesma injeção, com o limitador de mutações,
+// readAd, reconciliação de update e o journal de jobs/locks do gateway.
+let adsetCapacityActions;
+function capacityActions() {
+  if (!adsetCapacityActions) {
+    adsetCapacityActions = createAdsetCapacityActions({
+      resolveGraphAuth,
+      graphRequest,
+      graphUrl,
+      validatePagingUrl,
+      readAd,
+      updateAdWithReconciliation,
+      upsertJob,
+      updateJobStatus,
+      acquireLocks,
+      sanitizeGraphValue,
+      normalizeNumericId,
+      failure,
+      dbFirst,
+      dbAll,
+    });
+  }
+  return adsetCapacityActions;
+}
+
 async function performOperation(action, body, context) {
   // Só entra aqui a ação nova ou uma ação de leitura existente que traga um
   // parâmetro novo explícito; os pedidos atuais seguem o caminho de sempre.
   if (isMetaAdsReadRequest(action, body)) return readActions().perform(action, body, context);
+  if (isAdsetCapacityAction(action)) return capacityActions().perform(action, body, context);
   if (action === 'list_ads') return listAds(body, context);
   if (action === 'upload_image') return uploadImage(body, context);
   if (action === 'start_video_upload') return startVideoUpload(body, context);
@@ -1720,6 +1759,7 @@ function deriveResourceKeys(action, body) {
     return validateBatchJobs(body.jobs).map((job) => job.resource_key);
   }
   if (['activate_batch', 'rollback_batch'].includes(action)) return [`run:${clean(body.stage_operation_key)}`];
+  if (isAdsetCapacityAction(action)) return adsetCapacityResourceKeys(body);
   if (action === 'create_creative') return [`creative:${clean(body.account_id)}:${shortKey(body.operation_key)}`];
   if (action === 'create_campaign') return [`campaign:${clean(body.account_id)}:${shortKey(body.operation_key)}`];
   if (action === 'create_adset') return [`adset:${clean(body.account_id)}:${shortKey(body.operation_key)}`];
@@ -1785,6 +1825,9 @@ function normalizeFailure(error) {
       retry_after_seconds: Number(error.retry_after_seconds || 0),
       rate_state_reason: clean(error.rate_state_reason),
       compensation: error.compensation,
+      // Só a ação de capacidade do conjunto preenche; nas demais a chave nem
+      // aparece, e a resposta segue byte a byte igual.
+      ...(error.capacity ? { capacity: error.capacity } : {}),
     };
   }
   const name = clean(error?.name);

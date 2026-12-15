@@ -1,0 +1,533 @@
+// Capacidade do conjunto de anúncios (`ensure_adset_capacity`).
+//
+// A Meta recusa anúncio novo quando o conjunto já tem 50 anúncios não
+// arquivados. Esta ação, chamada dentro de um run de publicação antes do
+// `stage_batch`, libera só as vagas que faltam, arquivando anúncios PAUSED
+// pela política decidida pelo dono em 15/12/2026:
+//
+//   1. só anúncios com status configurado PAUSED (nunca ACTIVE, mesmo que o
+//      effective_status seja ADSET_PAUSED/CAMPAIGN_PAUSED);
+//   2. fora: criados há menos de 7 dias, alvos de replace_existing do próprio
+//      run (`exclude_ad_ids`), anúncios com job não terminal ou lock de outro
+//      run no journal, e anúncios em revisão (PENDING_REVIEW, IN_PROCESS,
+//      PREAPPROVED);
+//   3. ordem: sem entrega (spend = 0 e impressions = 0 vitalícios) primeiro,
+//      depois menor gasto vitalício, depois o mais antigo, desempate pelo ID;
+//   4. no máximo 5 arquivamentos por chamada; sem candidatos suficientes a
+//      ação falha fechada (`adset_capacity_insufficient_candidates`, 409).
+//
+// O módulo recebe as primitivas do gateway por injeção (autenticação,
+// graphRequest com o limitador de mutações, readAd, reconciliação de update,
+// journal de jobs e locks). Não muda WORKFLOW_CONTRACT_REVISION: a capacidade
+// é anunciada numa chave nova (`capabilities.adset_capacity`).
+
+export const ADSET_CAPACITY_REVISION = 'adset_capacity_archive_v1';
+export const ADSET_CAPACITY_ACTIONS = Object.freeze(['ensure_adset_capacity']);
+export const ADSET_CAPACITY_POLICY = 'paused_nodelivery_lowspend_oldest_v1';
+
+const ADSET_AD_LIMIT = 50;
+const ADSET_CAPACITY_MAX_ARCHIVE = 5;
+const ADSET_CAPACITY_MIN_AGE_DAYS = 7;
+const ADSET_CAPACITY_MIN_AGE_MS = ADSET_CAPACITY_MIN_AGE_DAYS * 86_400_000;
+const ADSET_CAPACITY_MAX_EXCLUDES = 50;
+const ADSET_CAPACITY_PAGE_SIZE = 100;
+const ADSET_CAPACITY_MAX_PAGES = 10;
+const ADSET_CAPACITY_INSIGHTS_CHUNK = 50;
+const ADSET_CAPACITY_MAX_JOB_ROWS = 500;
+const ADSET_CAPACITY_AD_FIELDS = 'id,name,status,effective_status,created_time,updated_time';
+// Tudo o que ainda ocupa vaga no conjunto (a Meta conta os não arquivados e
+// não excluídos). ARCHIVED e DELETED ficam fora do filtro e, por defesa, são
+// descartados de novo no código.
+const ADSET_CAPACITY_LIVE_STATUSES = Object.freeze([
+  'ACTIVE',
+  'PAUSED',
+  'PENDING_REVIEW',
+  'DISAPPROVED',
+  'PREAPPROVED',
+  'PENDING_BILLING_INFO',
+  'CAMPAIGN_PAUSED',
+  'ADSET_PAUSED',
+  'IN_PROCESS',
+  'WITH_ISSUES',
+]);
+const ADSET_CAPACITY_GONE_STATUSES = Object.freeze(['ARCHIVED', 'DELETED']);
+const ADSET_CAPACITY_REVIEW_STATUSES = Object.freeze(['PENDING_REVIEW', 'IN_PROCESS', 'PREAPPROVED']);
+// Status de job que não prendem mais o anúncio. Qualquer outro (inclusive um
+// desconhecido) conta como "em voo": na dúvida o anúncio não é arquivado.
+const ADSET_CAPACITY_TERMINAL_JOB_STATUSES = Object.freeze(['active', 'rolled_back', 'archived', 'failed']);
+
+function capacityText(value) {
+  return String(value ?? '').trim();
+}
+
+function capacityIsObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function capacityPresent(value) {
+  return value !== undefined && value !== null && value !== '';
+}
+
+// Capacidade pública (sem segredos) anunciada em GET /config.
+export function adsetCapacityCapabilities() {
+  return {
+    revision: ADSET_CAPACITY_REVISION,
+    actions: [...ADSET_CAPACITY_ACTIONS],
+    policies: [ADSET_CAPACITY_POLICY],
+    limit: ADSET_AD_LIMIT,
+    max_archive: ADSET_CAPACITY_MAX_ARCHIVE,
+    min_age_days: ADSET_CAPACITY_MIN_AGE_DAYS,
+  };
+}
+
+export function isAdsetCapacityAction(action) {
+  return ADSET_CAPACITY_ACTIONS.includes(capacityText(action));
+}
+
+// Lock de recurso: dois runs não reorganizam o mesmo conjunto ao mesmo tempo.
+export function adsetCapacityResourceKeys(body) {
+  const input = capacityIsObject(body) ? body : {};
+  const account = capacityText(input.account_id).replace(/^act_/, '');
+  const adset = capacityText(input.adset_id);
+  return [`adset-capacity:${account}:${adset}`];
+}
+
+export function createAdsetCapacityActions(deps) {
+  const {
+    resolveGraphAuth,
+    graphRequest,
+    graphUrl,
+    validatePagingUrl,
+    readAd,
+    updateAdWithReconciliation,
+    upsertJob,
+    updateJobStatus,
+    acquireLocks,
+    sanitizeGraphValue,
+    normalizeNumericId,
+    failure,
+    dbFirst,
+    dbAll,
+  } = deps || {};
+  for (const [name, dep] of Object.entries({
+    resolveGraphAuth, graphRequest, graphUrl, validatePagingUrl, readAd, updateAdWithReconciliation,
+    upsertJob, updateJobStatus, acquireLocks, sanitizeGraphValue, normalizeNumericId, failure, dbFirst, dbAll,
+  })) {
+    if (typeof dep !== 'function') throw new Error(`adset_capacity_dependency_missing:${name}`);
+  }
+
+  const reject = (code, httpStatus = 400, extra = {}) => failure(code, { classification: 'permanent', http_status: httpStatus, ...extra });
+
+  function normalizeRequest(body) {
+    const requiredFreeSlots = Number(body.required_free_slots);
+    if (!Number.isInteger(requiredFreeSlots) || requiredFreeSlots < 1 || requiredFreeSlots > ADSET_AD_LIMIT) {
+      throw reject('adset_capacity_required_free_slots_invalid');
+    }
+    if (capacityText(body.policy) !== ADSET_CAPACITY_POLICY) throw reject('adset_capacity_policy_invalid');
+    let maxArchive = ADSET_CAPACITY_MAX_ARCHIVE;
+    if (capacityPresent(body.max_archive)) {
+      maxArchive = Number(body.max_archive);
+      if (!Number.isInteger(maxArchive) || maxArchive < 1 || maxArchive > ADSET_CAPACITY_MAX_ARCHIVE) {
+        throw reject('adset_capacity_max_archive_invalid');
+      }
+    }
+    let excludeAdIds = [];
+    if (capacityPresent(body.exclude_ad_ids)) {
+      if (!Array.isArray(body.exclude_ad_ids) || body.exclude_ad_ids.length > ADSET_CAPACITY_MAX_EXCLUDES) {
+        throw reject('adset_capacity_exclude_ad_ids_invalid');
+      }
+      excludeAdIds = [...new Set(body.exclude_ad_ids.map((id) => normalizeNumericId(id, 'exclude_ad_id')))];
+    }
+    return {
+      adsetId: normalizeNumericId(body.adset_id, 'adset_id'),
+      requiredFreeSlots,
+      maxArchive,
+      excludeAdIds,
+    };
+  }
+
+  // (a) O conjunto precisa ser um dos configurados no perfil do token.
+  async function loadAuthorizedAdset(tokenId, adsetId, env) {
+    const row = await dbFirst(env, 'SELECT metadata_json FROM credential_tokens WHERE id = ?', tokenId);
+    let metadata = {};
+    try {
+      metadata = JSON.parse(capacityText(row && row.metadata_json) || '{}');
+    } catch {
+      metadata = {};
+    }
+    const config = capacityIsObject(metadata) && capacityIsObject(metadata.meta_ads_publish) ? metadata.meta_ads_publish : {};
+    const allowed = [config.adset_id, config.carousel_native_adset_id]
+      .map((value) => capacityText(value).replace(/^act_/, ''))
+      .filter((value) => /^\d{5,30}$/.test(value));
+    if (!allowed.includes(adsetId)) {
+      throw failure('adset_not_authorized_for_token', { classification: 'auth', http_status: 403 });
+    }
+    // Lista opcional de protegidos. Ausente ou vazia é o padrão (decisão de
+    // 15/12: sem protegidos); só IDs numéricos válidos entram.
+    const capacityConfig = capacityIsObject(config.adset_capacity) ? config.adset_capacity : {};
+    const protectedIds = (Array.isArray(capacityConfig.protected_ad_ids) ? capacityConfig.protected_ad_ids : [])
+      .map((value) => capacityText(value))
+      .filter((value) => /^\d{5,30}$/.test(value));
+    return { protectedIds: new Set(protectedIds) };
+  }
+
+  // (b) Leitura ao vivo de tudo o que ocupa vaga no conjunto, paginada.
+  async function listLiveAds(auth, adsetId, context) {
+    let url = graphUrl(auth.apiVersion, `${adsetId}/ads`, {
+      fields: ADSET_CAPACITY_AD_FIELDS,
+      effective_status: JSON.stringify(ADSET_CAPACITY_LIVE_STATUSES),
+      limit: String(ADSET_CAPACITY_PAGE_SIZE),
+    });
+    const ads = [];
+    const seen = new Set();
+    let pages = 0;
+    while (url) {
+      pages += 1;
+      if (pages > ADSET_CAPACITY_MAX_PAGES) throw reject('adset_capacity_page_limit', 409);
+      const result = await graphRequest(url, { method: 'GET' }, auth, context);
+      const payload = capacityIsObject(result.body) ? result.body : {};
+      for (const raw of Array.isArray(payload.data) ? payload.data : []) {
+        const ad = capacityIsObject(raw) ? raw : {};
+        const id = capacityText(ad.id);
+        if (!/^\d{5,30}$/.test(id) || seen.has(id)) continue;
+        if (ADSET_CAPACITY_GONE_STATUSES.includes(capacityText(ad.effective_status).toUpperCase())) continue;
+        if (ADSET_CAPACITY_GONE_STATUSES.includes(capacityText(ad.status).toUpperCase())) continue;
+        seen.add(id);
+        ads.push({
+          id,
+          name: capacityText(ad.name),
+          status: capacityText(ad.status).toUpperCase(),
+          effective_status: capacityText(ad.effective_status).toUpperCase(),
+          created_time: capacityText(ad.created_time),
+          updated_time: capacityText(ad.updated_time),
+        });
+      }
+      url = validatePagingUrl(payload.paging && payload.paging.next, auth.apiVersion);
+    }
+    return { ads, pages };
+  }
+
+  // Anúncios presos por outro trabalho no journal: job não terminal (de
+  // qualquer run) ou lock `ad:<id>` vigente de outro run.
+  async function loadInFlightAdIds(context, adsetId) {
+    const terminal = ADSET_CAPACITY_TERMINAL_JOB_STATUSES;
+    const jobs = await dbAll(context.env,
+      `SELECT run_id, operation_key, resource_key, status, result_json
+         FROM meta_ads_publish_jobs
+        WHERE status NOT IN (${terminal.map(() => '?').join(', ')})
+        LIMIT ${ADSET_CAPACITY_MAX_JOB_ROWS + 1}`,
+      ...terminal,
+    );
+    if (jobs.length > ADSET_CAPACITY_MAX_JOB_ROWS) throw reject('adset_capacity_jobs_scan_limit', 409);
+    const ownPrefix = `${capacityText(context.operationKey)}:archive:`;
+    const ids = new Set();
+    for (const job of jobs) {
+      // Um job de arquivamento desta mesma operação (tentativa anterior) não
+      // a bloqueia: o readAd antes do POST confere o estado real.
+      if (capacityText(job.operation_key).startsWith(ownPrefix)) continue;
+      const resourceKey = capacityText(job.resource_key);
+      const adMatch = resourceKey.match(/^ad:(\d{5,30})$/);
+      let result = {};
+      try { result = JSON.parse(capacityText(job.result_json) || '{}'); } catch { result = {}; }
+      const resultAdId = capacityText(capacityIsObject(result) ? result.ad_id : '');
+      if (adMatch) ids.add(adMatch[1]);
+      if (/^\d{5,30}$/.test(resultAdId)) ids.add(resultAdId);
+      // Um create_new deste conjunto sem ad_id no journal (por exemplo, em
+      // reconciliation_required) pode ser qualquer anúncio: falha fechada.
+      if (!adMatch && !/^\d{5,30}$/.test(resultAdId) && resourceKey.startsWith(`adset:${adsetId}:`)) {
+        throw reject('adset_capacity_in_flight_unresolved', 409);
+      }
+    }
+    const locks = await dbAll(context.env,
+      `SELECT resource_key FROM meta_ads_publish_locks
+        WHERE resource_key LIKE 'ad:%' AND run_id != ? AND expires_at > ?`,
+      capacityText(context.runId), new Date().toISOString(),
+    );
+    for (const lock of locks) {
+      const match = capacityText(lock.resource_key).match(/^ad:(\d{5,30})$/);
+      if (match) ids.add(match[1]);
+    }
+    return ids;
+  }
+
+  function parseCreatedMs(value) {
+    // A Graph devolve `2026-12-01T10:00:00-0300`; normaliza o fuso para
+    // `-03:00` antes de interpretar.
+    const text = capacityText(value).replace(/([+-]\d{2})(\d{2})$/, '$1:$2');
+    const parsed = Date.parse(text);
+    return Number.isFinite(parsed) ? parsed : NaN;
+  }
+
+  // (d) Classifica cada anúncio vivo num único balde, na ordem abaixo.
+  function classify(ads, { excludeAdIds, inFlight, protectedIds, nowMs }) {
+    const counts = {
+      eligible: 0,
+      excluded_active: 0,
+      excluded_review: 0,
+      excluded_run_targets: 0,
+      excluded_in_flight: 0,
+      excluded_protected: 0,
+      excluded_recent: 0,
+    };
+    const eligible = [];
+    const runTargets = new Set(excludeAdIds);
+    for (const ad of ads) {
+      const createdMs = parseCreatedMs(ad.created_time);
+      if (ad.status !== 'PAUSED') counts.excluded_active += 1;
+      else if (ADSET_CAPACITY_REVIEW_STATUSES.includes(ad.effective_status)) counts.excluded_review += 1;
+      else if (runTargets.has(ad.id)) counts.excluded_run_targets += 1;
+      else if (inFlight.has(ad.id)) counts.excluded_in_flight += 1;
+      else if (protectedIds.has(ad.id)) counts.excluded_protected += 1;
+      // Data ilegível conta como recente: na dúvida não arquiva.
+      else if (!Number.isFinite(createdMs) || nowMs - createdMs < ADSET_CAPACITY_MIN_AGE_MS) counts.excluded_recent += 1;
+      else {
+        counts.eligible += 1;
+        eligible.push({ ...ad, created_ms: createdMs });
+      }
+    }
+    return { counts, eligible };
+  }
+
+  // (e) Gasto e impressões vitalícios (date_preset=maximum) dos candidatos.
+  // Sem a guarda de leitura do módulo meta-ads-read: esta ação é mutating e
+  // roda dentro do run, depois de POSTs do próprio limitador.
+  async function loadLifetimeDelivery(auth, adIds, context) {
+    const delivery = new Map(adIds.map((id) => [id, { spend: 0, impressions: 0 }]));
+    for (let index = 0; index < adIds.length; index += ADSET_CAPACITY_INSIGHTS_CHUNK) {
+      const chunk = adIds.slice(index, index + ADSET_CAPACITY_INSIGHTS_CHUNK);
+      let url = graphUrl(auth.apiVersion, `act_${auth.accountId}/insights`, {
+        level: 'ad',
+        fields: 'ad_id,spend,impressions',
+        date_preset: 'maximum',
+        filtering: JSON.stringify([{ field: 'ad.id', operator: 'IN', value: chunk }]),
+        limit: String(ADSET_CAPACITY_PAGE_SIZE),
+      });
+      let pages = 0;
+      while (url) {
+        pages += 1;
+        if (pages > ADSET_CAPACITY_MAX_PAGES) throw reject('adset_capacity_page_limit', 409);
+        const result = await graphRequest(url, { method: 'GET' }, auth, context);
+        const payload = capacityIsObject(result.body) ? result.body : {};
+        for (const raw of Array.isArray(payload.data) ? payload.data : []) {
+          const row = capacityIsObject(raw) ? raw : {};
+          const adId = capacityText(row.ad_id);
+          if (!delivery.has(adId)) continue;
+          const spend = Number(capacityPresent(row.spend) ? row.spend : 0);
+          const impressions = Number(capacityPresent(row.impressions) ? row.impressions : 0);
+          if (!Number.isFinite(spend) || !Number.isFinite(impressions) || spend < 0 || impressions < 0) {
+            throw reject('adset_capacity_insights_invalid', 502);
+          }
+          const current = delivery.get(adId);
+          // Uma linha por anúncio sem time_increment; somar cobre uma divisão
+          // inesperada em várias linhas.
+          delivery.set(adId, { spend: current.spend + spend, impressions: current.impressions + impressions });
+        }
+        url = validatePagingUrl(payload.paging && payload.paging.next, auth.apiVersion);
+      }
+    }
+    return delivery;
+  }
+
+  function compareIds(left, right) {
+    if (left.length !== right.length) return left.length - right.length;
+    return left < right ? -1 : left > right ? 1 : 0;
+  }
+
+  // (f) Sem entrega primeiro, depois menor gasto, mais antigo, menor ID.
+  function rankCandidates(eligible, delivery) {
+    return eligible
+      .map((ad) => {
+        const stats = delivery.get(ad.id) || { spend: 0, impressions: 0 };
+        return { ...ad, spend: stats.spend, impressions: stats.impressions, no_delivery: stats.spend === 0 && stats.impressions === 0 };
+      })
+      .sort((left, right) => (
+        (Number(right.no_delivery) - Number(left.no_delivery))
+        || (left.spend - right.spend)
+        || (left.created_ms - right.created_ms)
+        || compareIds(left.id, right.id)
+      ))
+      .map((ad, index) => ({ ...ad, rank: index + 1 }));
+  }
+
+  // (g) Um anúncio por vez: readAd, POST status=ARCHIVED pelo limitador,
+  // readback exigindo ARCHIVED, job no journal.
+  async function archiveOne(auth, adsetId, candidate, context) {
+    const jobKey = `${capacityText(context.operationKey)}:archive:${candidate.id}`;
+    const resourceKey = `ad:${candidate.id}`;
+    await acquireLocks(context.env, context.runId, context.operationKey, [resourceKey]).catch((error) => {
+      throw failure(capacityText(error && error.message) || 'resource_locked', { classification: 'transient', retryable: true, http_status: 409 });
+    });
+    const previous = await readAd(auth, candidate.id, context);
+    const previousStatus = capacityText(previous && previous.status).toUpperCase();
+    const previousEffective = capacityText(previous && previous.effective_status).toUpperCase();
+    if (capacityText(previous && previous.adset_id) !== adsetId || previousStatus !== 'PAUSED'
+      || ADSET_CAPACITY_REVIEW_STATUSES.includes(previousEffective)) {
+      throw reject('adset_capacity_candidate_changed', 409);
+    }
+    const record = {
+      operation_key: jobKey,
+      token_id: auth.tokenId,
+      account_id: auth.accountId,
+      api_version: auth.apiVersion,
+      destination_group: '',
+      creative_group_key: '',
+      action: 'archive_for_capacity',
+      resource_key: resourceKey,
+      ad_id: candidate.id,
+      adset_id: adsetId,
+      previous_state: sanitizeGraphValue(previous),
+      policy: ADSET_CAPACITY_POLICY,
+      rank: candidate.rank,
+      spend: candidate.spend,
+      impressions: candidate.impressions,
+    };
+    // O job entra como `archiving` antes do POST: outro run que leia o
+    // journal no meio do caminho já vê o anúncio como em voo.
+    await upsertJob(context.env, context.runId, record, 'archiving');
+    try {
+      await updateAdWithReconciliation(auth, candidate.id, { status: 'ARCHIVED' }, context);
+      const after = await readAd(auth, candidate.id, context);
+      if (capacityText(after && after.status).toUpperCase() !== 'ARCHIVED') {
+        throw failure('adset_capacity_archive_readback_mismatch', {
+          classification: 'ambiguous', ambiguous: true, retryable: false, http_status: 502,
+        });
+      }
+      await upsertJob(context.env, context.runId, { ...record, archive_readback: sanitizeGraphValue(after) }, 'archived');
+    } catch (error) {
+      const ambiguous = !(error && typeof error === 'object' && error.classification) || Boolean(error.ambiguous);
+      try {
+        await updateJobStatus(context.env, jobKey, ambiguous ? 'reconciliation_required' : 'failed', {
+          ad_id: candidate.id,
+          error: capacityText(error && error.message).slice(0, 300),
+        });
+      } catch {
+        // O erro original é o que importa; o job fica como `archiving`
+        // (não terminal), o que mantém o anúncio fora de novos candidatos.
+      }
+      throw error;
+    }
+    return {
+      ad_id: candidate.id,
+      name: candidate.name,
+      created_time: candidate.created_time,
+      effective_status_before: previousEffective || candidate.effective_status,
+      spend: candidate.spend,
+      impressions: candidate.impressions,
+      rank: candidate.rank,
+    };
+  }
+
+  async function ensureAdsetCapacity(body, context) {
+    const input = capacityIsObject(body) ? body : {};
+    let mutated = false;
+    try {
+      const request = normalizeRequest(input);
+      const auth = await resolveGraphAuth(input, context);
+      const { protectedIds } = await loadAuthorizedAdset(auth.tokenId, request.adsetId, context.env);
+      const before = await listLiveAds(auth, request.adsetId, context);
+      const liveCountBefore = before.ads.length;
+      const archiveNeeded = Math.max(0, liveCountBefore + request.requiredFreeSlots - ADSET_AD_LIMIT);
+      const base = {
+        policy_revision: ADSET_CAPACITY_REVISION,
+        policy: ADSET_CAPACITY_POLICY,
+        adset_id: request.adsetId,
+        limit: ADSET_AD_LIMIT,
+        max_archive: request.maxArchive,
+        live_count_before: liveCountBefore,
+        required_free_slots: request.requiredFreeSlots,
+        archive_needed: archiveNeeded,
+      };
+      if (archiveNeeded === 0) {
+        return sanitizeGraphValue({
+          ...base,
+          archived: [],
+          live_count_after: liveCountBefore,
+          available_after: ADSET_AD_LIMIT - liveCountBefore,
+          candidates: null,
+        });
+      }
+
+      const inFlight = await loadInFlightAdIds(context, request.adsetId);
+      const { counts, eligible } = classify(before.ads, {
+        excludeAdIds: request.excludeAdIds, inFlight, protectedIds, nowMs: Date.now(),
+      });
+      if (archiveNeeded > eligible.length || archiveNeeded > request.maxArchive) {
+        throw reject('adset_capacity_insufficient_candidates', 409, {
+          capacity: {
+            adset_id: request.adsetId,
+            limit: ADSET_AD_LIMIT,
+            live_count: liveCountBefore,
+            required_free_slots: request.requiredFreeSlots,
+            archive_needed: archiveNeeded,
+            max_archive: request.maxArchive,
+            candidates: counts,
+          },
+        });
+      }
+
+      const delivery = await loadLifetimeDelivery(auth, eligible.map((ad) => ad.id), context);
+      const ranked = rankCandidates(eligible, delivery);
+      const selected = ranked.slice(0, archiveNeeded);
+
+      const archived = [];
+      for (const candidate of selected) {
+        mutated = true;
+        archived.push(await archiveOne(auth, request.adsetId, candidate, context));
+      }
+
+      // (h) Recontagem ao vivo. Os IDs com readback ARCHIVED confirmado não
+      // contam, mesmo que a listagem ainda os traga por atraso de propagação.
+      const archivedIds = new Set(archived.map((entry) => entry.ad_id));
+      const after = await listLiveAds(auth, request.adsetId, context);
+      const liveCountAfter = after.ads.filter((ad) => !archivedIds.has(ad.id)).length;
+      const availableAfter = ADSET_AD_LIMIT - liveCountAfter;
+      if (availableAfter < request.requiredFreeSlots) {
+        // Alguém ocupou vaga em paralelo. Os arquivamentos feitos estão no
+        // journal; repetir a operação recalcula a partir do estado ao vivo.
+        throw failure('adset_capacity_not_reached', {
+          classification: 'transient', retryable: false, http_status: 409,
+          capacity: {
+            adset_id: request.adsetId,
+            live_count_after: liveCountAfter,
+            required_free_slots: request.requiredFreeSlots,
+            archived_ad_ids: [...archivedIds],
+          },
+        });
+      }
+      return sanitizeGraphValue({
+        ...base,
+        archived,
+        live_count_after: liveCountAfter,
+        available_after: availableAfter,
+        candidates: counts,
+      });
+    } catch (error) {
+      if (mutated) throw error;
+      // Antes do primeiro POST nada mudou na Meta: uma falha de leitura nunca
+      // leva o run a `reconciliation_required`.
+      if (error && typeof error === 'object' && error.classification) {
+        error.ambiguous = false;
+        throw error;
+      }
+      throw failure('adset_capacity_read_failed', { classification: 'transient', retryable: false, http_status: 502 });
+    }
+  }
+
+  async function perform(action, body, context) {
+    if (!isAdsetCapacityAction(action)) throw reject('invalid_action');
+    return ensureAdsetCapacity(body, context);
+  }
+
+  return Object.freeze({ perform, ensureAdsetCapacity, classify, rankCandidates });
+}
+
+// Nomes únicos no bundle: evitam que o empacotador renomeie símbolos do gateway.
+export const adsetCapacityInternals = Object.freeze({
+  limit: ADSET_AD_LIMIT,
+  maxArchive: ADSET_CAPACITY_MAX_ARCHIVE,
+  minAgeDays: ADSET_CAPACITY_MIN_AGE_DAYS,
+  liveStatuses: ADSET_CAPACITY_LIVE_STATUSES,
+  reviewStatuses: ADSET_CAPACITY_REVIEW_STATUSES,
+  terminalJobStatuses: ADSET_CAPACITY_TERMINAL_JOB_STATUSES,
+  adFields: ADSET_CAPACITY_AD_FIELDS,
+});

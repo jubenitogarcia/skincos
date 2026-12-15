@@ -94,7 +94,13 @@ test('config exposes metadata and opaque token ids without token material', asyn
   // A capacidade de leitura histórica é uma chave aditiva: não altera a
   // revisão do contrato nem as chaves que o workflow confere.
   assert.equal(body.capabilities.workflow_contract_revision, 'meta_destination_contract_v18_live_campaign_cta');
-  assert.deepEqual(Object.keys(body.capabilities).sort(), ['read_only', 'video_upload', 'workflow_contract_revision']);
+  assert.deepEqual(Object.keys(body.capabilities).sort(), ['adset_capacity', 'read_only', 'video_upload', 'workflow_contract_revision']);
+  // Capacidade do conjunto: chave aditiva, também sem tocar na revisão.
+  assert.equal(body.capabilities.adset_capacity.revision, 'adset_capacity_archive_v1');
+  assert.deepEqual(body.capabilities.adset_capacity.actions, ['ensure_adset_capacity']);
+  assert.equal(body.capabilities.adset_capacity.limit, 50);
+  assert.equal(body.capabilities.adset_capacity.max_archive, 5);
+  assert.equal(body.capabilities.adset_capacity.min_age_days, 7);
   assert.equal(body.capabilities.read_only.revision, 'meta_ads_read_v1');
   assert.deepEqual(body.capabilities.read_only.graph_methods, ['GET']);
   assert.deepEqual(body.capabilities.read_only.actions, ['get_insights']);
