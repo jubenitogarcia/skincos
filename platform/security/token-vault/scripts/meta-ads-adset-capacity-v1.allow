@@ -1,0 +1,43 @@
+# Diferenças esperadas entre o branch codex/token-vault-meta-ads-leitura-prod
+# e este branch (ensure_adset_capacity). Para comparar com o bundle de
+# produção, passe também scripts/meta-ads-read-v1.allow.
+# Declarações do gateway alteradas:
+ALLOWED_ACTIONS
+getConfig
+performOperation
+deriveResourceKeys
+normalizeFailure
+# MUTATING_ACTIONS já existia, mas não era usada e o esbuild a descartava; com
+# o spread do import ela passa a aparecer no bundle (continua sem uso).
+MUTATING_ACTIONS
+# Declarações novas (módulo meta-ads-adset-capacity.js e sua ligação):
+ADSET_CAPACITY_REVISION
+ADSET_CAPACITY_ACTIONS
+ADSET_CAPACITY_POLICY
+ADSET_AD_LIMIT
+ADSET_CAPACITY_MAX_ARCHIVE
+ADSET_CAPACITY_MIN_AGE_DAYS
+ADSET_CAPACITY_MIN_AGE_MS
+ADSET_CAPACITY_MAX_EXCLUDES
+ADSET_CAPACITY_PAGE_SIZE
+ADSET_CAPACITY_MAX_PAGES
+ADSET_CAPACITY_INSIGHTS_CHUNK
+ADSET_CAPACITY_MAX_JOB_ROWS
+ADSET_CAPACITY_AD_FIELDS
+ADSET_CAPACITY_LIVE_STATUSES
+ADSET_CAPACITY_GONE_STATUSES
+ADSET_CAPACITY_REVIEW_STATUSES
+ADSET_CAPACITY_TERMINAL_JOB_STATUSES
+ADSET_CAPACITY_POST_NOT_SENT
+capacityText
+capacityIsObject
+capacityPresent
+adsetCapacityCapabilities
+isAdsetCapacityAction
+adsetCapacityResourceKeys
+createAdsetCapacityActions
+adsetCapacityInternals
+adsetCapacityActions
+capacityActions
+# Compensação do stage_batch: o job em reconciliation_required mantém o ad_id.
+compensateStaged

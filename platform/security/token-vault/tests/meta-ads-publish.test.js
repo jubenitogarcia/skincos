@@ -94,7 +94,13 @@ test('config exposes metadata and opaque token ids without token material', asyn
   // A capacidade de leitura histórica é uma chave aditiva: não altera a
   // revisão do contrato nem as chaves que o workflow confere.
   assert.equal(body.capabilities.workflow_contract_revision, 'meta_destination_contract_v18_live_campaign_cta');
-  assert.deepEqual(Object.keys(body.capabilities).sort(), ['read_only', 'video_upload', 'workflow_contract_revision']);
+  assert.deepEqual(Object.keys(body.capabilities).sort(), ['adset_capacity', 'read_only', 'video_upload', 'workflow_contract_revision']);
+  // Capacidade do conjunto: chave aditiva, também sem tocar na revisão.
+  assert.equal(body.capabilities.adset_capacity.revision, 'adset_capacity_archive_v1');
+  assert.deepEqual(body.capabilities.adset_capacity.actions, ['ensure_adset_capacity']);
+  assert.equal(body.capabilities.adset_capacity.limit, 50);
+  assert.equal(body.capabilities.adset_capacity.max_archive, 5);
+  assert.equal(body.capabilities.adset_capacity.min_age_days, 7);
   assert.equal(body.capabilities.read_only.revision, 'meta_ads_read_v1');
   assert.deepEqual(body.capabilities.read_only.graph_methods, ['GET']);
   assert.deepEqual(body.capabilities.read_only.actions, ['get_insights']);
@@ -666,6 +672,35 @@ test('stage batch compensates earlier ads when a later permanent mutation fails'
   assert.equal(firstAdPosts.length, 2);
   assert.equal(firstAdPosts[1].body.name, 'Old ad 11111');
   assert.equal(firstAdPosts[1].body.creative.creative_id, '811111');
+});
+
+test('a failed compensation keeps the ad_id in the journal of the job in reconciliation', async () => {
+  let firstAdPosts = 0;
+  const { db, context } = gatewayContext(async (url, init) => {
+    const parsed = new URL(url);
+    if (init.method === 'GET') {
+      const adId = parsed.pathname.split('/').pop();
+      return jsonResponse({ id: adId, name: `Old ad ${adId}`, status: 'PAUSED', adset_id: '323456789', creative: { id: `8${adId}` } });
+    }
+    if (parsed.pathname.endsWith('/11111')) {
+      firstAdPosts += 1;
+      // O stage passa; a restauração da compensação é recusada.
+      if (firstAdPosts === 1) return jsonResponse({ success: true });
+    }
+    return jsonResponse({ error: { code: 100, message: 'Invalid parameter', is_transient: false } }, 400);
+  });
+  let caught;
+  try {
+    await __test.stageBatch({ jobs: [replacementJob('11111', 'job:one1'), replacementJob('22222', 'job:two2')] }, context);
+  } catch (error) {
+    caught = error;
+  }
+  assert.ok(caught);
+  assert.equal(caught.compensation.reconciliation_required, true);
+  const update = db.statements.find((entry) => entry.sql.includes('UPDATE meta_ads_publish_jobs') && entry.values[0] === 'reconciliation_required');
+  assert.ok(update);
+  assert.equal(update.values[3], 'job:one1');
+  assert.equal(JSON.parse(update.values[1]).ad_id, '11111');
 });
 
 test('ambiguous update timeout reconciles by reading the final ad state', async () => {
