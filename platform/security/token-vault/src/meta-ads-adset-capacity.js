@@ -17,8 +17,11 @@
 //      workflow reparte 5 por execução entre os conjuntos); sem candidatos
 //      suficientes a ação falha fechada (`adset_capacity_insufficient_candidates`, 409).
 //   5. anúncios create_new do próprio run (journal, mesmo run_id e conjunto)
-//      que já estão vivos no conjunto ocupam as vagas pedidas: numa retomada
-//      depois do stage_batch eles são descontados de `required_free_slots`.
+//      nunca são candidatos. Os que constam como `created_new` no resultado
+//      de um stage_batch COMPLETED do run e estão vivos ocupam as vagas
+//      pedidas: numa retomada depois desse stage eles são descontados de
+//      `required_free_slots`. Os que sobraram de um stage_batch falho não
+//      são descontados, porque o stage vai rodar de novo e criar outros.
 //
 // O módulo recebe as primitivas do gateway por injeção (autenticação,
 // graphRequest com o limitador de mutações, readAd, journal de jobs e locks). Não muda WORKFLOW_CONTRACT_REVISION: a capacidade
@@ -37,6 +40,7 @@ const ADSET_CAPACITY_PAGE_SIZE = 100;
 const ADSET_CAPACITY_MAX_PAGES = 10;
 const ADSET_CAPACITY_INSIGHTS_CHUNK = 50;
 const ADSET_CAPACITY_MAX_JOB_ROWS = 500;
+const ADSET_CAPACITY_MAX_STAGE_OPERATIONS = 50;
 const ADSET_CAPACITY_AD_FIELDS = 'id,name,status,effective_status,created_time,updated_time';
 // Tudo o que ainda ocupa vaga no conjunto (a Meta conta os não arquivados e
 // não excluídos). ARCHIVED e DELETED ficam fora do filtro e, por defesa, são
@@ -281,14 +285,24 @@ export function createAdsetCapacityActions(deps) {
     return ids;
   }
 
-  // Anúncios que create_new do PRÓPRIO run já criou neste conjunto (qualquer
-  // status do job). Numa retomada depois do stage_batch eles já estão vivos
-  // e o stage faz replay sem criar nada: as vagas pedidas já estão ocupadas
-  // por eles e não podem virar arquivamento de anúncios antigos.
-  async function loadOwnRunCreatedAdIds(context, adsetId) {
+  // Anúncios create_new do PRÓPRIO run neste conjunto, em dois recortes:
+  //
+  //   - `created`: todo create_new do run com ad_id no journal, em qualquer
+  //     status do job. Nunca vira candidato a arquivamento.
+  //   - `staged`: só os ad_id com `created_new` no result_json de uma operação
+  //     stage_batch COMPLETED do run. Só esses ocupam as vagas pedidas: com o
+  //     stage completed o replay devolve o resultado salvo e não cria nada.
+  //
+  // Um stage_batch que falhou deixa os create_new já feitos PAUSED (jobs
+  // `rolled_back`), mas a operação fica `failed` e a retomada roda o stage do
+  // zero, criando anúncios novos. Descontar esses anúncios deixaria o stage
+  // sem vaga a cada execução; por isso o status do job não serve de critério.
+  async function loadOwnRunCreatedAds(context, adsetId) {
     const runId = capacityText(context.runId);
     const adsetPrefix = `adset:${adsetId}:`;
-    if (!runId) return new Set();
+    const created = new Set();
+    const staged = new Set();
+    if (!runId) return { created, staged };
     const jobs = await dbAll(context.env,
       `SELECT run_id, operation_key, resource_key, action, status, result_json
          FROM meta_ads_publish_jobs
@@ -302,12 +316,37 @@ export function createAdsetCapacityActions(deps) {
       && capacityText(job.action) === 'create_new'
     ));
     if (own.length > ADSET_CAPACITY_MAX_JOB_ROWS) throw reject('adset_capacity_jobs_scan_limit', 409);
-    const ids = new Set();
     for (const job of own) {
       const adId = jobResultAdId(job);
-      if (adId) ids.add(adId);
+      if (adId) created.add(adId);
     }
-    return ids;
+    if (!created.size) return { created, staged };
+    const operations = await dbAll(context.env,
+      `SELECT run_id, action, status, result_json
+         FROM meta_ads_publish_operations
+        WHERE run_id = ? AND action = 'stage_batch' AND status = 'completed'
+        LIMIT ${ADSET_CAPACITY_MAX_STAGE_OPERATIONS + 1}`,
+      runId,
+    );
+    const completed = operations.filter((operation) => (
+      capacityText(operation.run_id) === runId
+      && capacityText(operation.action) === 'stage_batch'
+      && capacityText(operation.status) === 'completed'
+    ));
+    if (completed.length > ADSET_CAPACITY_MAX_STAGE_OPERATIONS) throw reject('adset_capacity_jobs_scan_limit', 409);
+    for (const operation of completed) {
+      let result = {};
+      try { result = JSON.parse(capacityText(operation.result_json) || '{}'); } catch { result = {}; }
+      const records = capacityIsObject(result) && Array.isArray(result.jobs) ? result.jobs : [];
+      for (const record of records) {
+        if (!capacityIsObject(record) || record.created_new !== true) continue;
+        if (capacityText(record.action) !== 'create_new') continue;
+        if (!capacityText(record.resource_key).startsWith(adsetPrefix)) continue;
+        const adId = capacityText(record.ad_id);
+        if (created.has(adId)) staged.add(adId);
+      }
+    }
+    return { created, staged };
   }
 
   function parseCreatedMs(value) {
@@ -668,11 +707,14 @@ export function createAdsetCapacityActions(deps) {
       progress.archived.push(...previousAttempt);
       const before = await listLiveAds(auth, request.adsetId, context);
       const liveCountBefore = before.ads.length;
-      // Retomada depois do stage_batch: os anúncios que o próprio run já
-      // criou e estão vivos ocupam as vagas pedidas (o stage faz replay e
-      // não cria de novo). Só o restante precisa de vaga livre.
-      const ownRunCreated = await loadOwnRunCreatedAdIds(context, request.adsetId);
-      const ownRunLiveAds = before.ads.map((ad) => ad.id).filter((id) => ownRunCreated.has(id)).sort(compareIds);
+      // Retomada depois de um stage_batch COMPLETED: os anúncios que ele
+      // criou e estão vivos ocupam as vagas pedidas (o stage faz replay e não
+      // cria de novo). Só o restante precisa de vaga livre. Com o stage
+      // falho ou ausente não há desconto (ver loadOwnRunCreatedAds).
+      const ownRun = await loadOwnRunCreatedAds(context, request.adsetId);
+      const liveIds = before.ads.map((ad) => ad.id);
+      const ownRunLiveAds = liveIds.filter((id) => ownRun.staged.has(id)).sort(compareIds);
+      const ownRunCreatedLive = liveIds.filter((id) => ownRun.created.has(id)).sort(compareIds);
       const freeSlotsNeeded = Math.max(0, request.requiredFreeSlots - ownRunLiveAds.length);
       const archiveNeeded = Math.max(0, liveCountBefore + freeSlotsNeeded - ADSET_AD_LIMIT);
       const base = {
@@ -698,9 +740,10 @@ export function createAdsetCapacityActions(deps) {
       }
 
       const inFlight = await loadInFlightAdIds(context, request.adsetId);
-      // Os anúncios do próprio run nunca são candidatos: contam como alvos do run.
+      // Os create_new do próprio run (qualquer status do job, descontados ou
+      // não) nunca são candidatos: contam como alvos do run.
       const { counts, eligible } = classify(before.ads, {
-        excludeAdIds: [...request.excludeAdIds, ...ownRunLiveAds], inFlight, protectedIds, nowMs: Date.now(),
+        excludeAdIds: [...request.excludeAdIds, ...ownRunCreatedLive], inFlight, protectedIds, nowMs: Date.now(),
       });
       // O que tentativas anteriores desta operação já arquivaram entra no
       // limite de 5 por operação.

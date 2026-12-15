@@ -16,12 +16,22 @@ política decidida pelo dono em 15/12/2026.
   Com 0, a ação devolve o resultado sem arquivar, sem insights e sem POST.
 - **Anúncios do próprio run (`own_run_live_ads`):** anúncios vivos no
   conjunto que são `ad_id` de jobs `create_new` do **mesmo** `run_id` e deste
-  conjunto (`resource_key = adset:<conjunto>:*`), em qualquer status do job.
-  Numa retomada depois do `stage_batch` (o run já criou os anúncios PAUSED e
-  o stage vai fazer replay sem criar nada) eles já ocupam as vagas pedidas e
-  são descontados de `required_free_slots`; sem isso a retomada arquivaria
-  anúncios antigos sem necessidade. Eles também nunca são candidatos (contam
-  em `excluded_run_targets`). Jobs de outros runs não descontam nada.
+  conjunto (`resource_key = adset:<conjunto>:*`) **e** que constam com
+  `created_new: true` no `result_json.jobs` de uma operação `stage_batch`
+  **`completed`** do mesmo run. Numa retomada depois desse stage (o run já
+  criou os anúncios PAUSED e o stage faz replay sem criar nada) eles já
+  ocupam as vagas pedidas e são descontados de `required_free_slots`; sem
+  isso a retomada arquivaria anúncios antigos sem necessidade. O status do
+  job não decide: depois de um `activate_batch` falho os jobs ficam
+  `rolled_back`, mas o stage `completed` faz replay e o desconto vale.
+  Com o `stage_batch` **`failed`** (ou ausente) não há desconto: a
+  compensação só pausa os `create_new` já criados (jobs `rolled_back`), e a
+  retomada roda o stage do zero, criando anúncios novos que precisam das
+  vagas de verdade. Descontar esses restos travaria o run: a Meta recusaria
+  o stage no limite de 50 a cada execução. Todo `create_new` do próprio run
+  com `ad_id` no journal, descontado ou não, em qualquer status do job, fica
+  fora dos candidatos (conta em `excluded_run_targets`). Jobs e stages de
+  outros runs não descontam nada.
 - **Só `status` configurado `PAUSED`.** Nunca `ACTIVE`, mesmo com
   `effective_status` `ADSET_PAUSED` ou `CAMPAIGN_PAUSED`.
 - **Fora da lista** (cada anúncio cai num único balde, nesta ordem):
@@ -186,9 +196,9 @@ outra operação continua prendendo o anúncio.
 2a. Resolver arquivamentos não terminais da mesma `operation_key` (§2, "Falha no meio e retomada").
 3. Listar ao vivo `GET /<adset>/ads?fields=id,name,status,effective_status,created_time,updated_time&effective_status=[todos menos ARCHIVED/DELETED]&limit=100`,
    seguindo `paging.next` (só host e versão da Graph, até 10 páginas).
-4. Ler no journal os `create_new` do próprio run neste conjunto
-   (`own_run_live_ads`), calcular `free_slots_needed` e `archive_needed`; com
-   0, devolver.
+4. Ler no journal os `create_new` do próprio run neste conjunto e, deles,
+   os que constam num `stage_batch` `completed` do run (`own_run_live_ads`),
+   calcular `free_slots_needed` e `archive_needed`; com 0, devolver.
 5. Classificar (journal de jobs e locks no D1) e falhar fechado se faltar candidato.
 6. Ler insights vitalícios dos elegíveis: `GET act_<conta>/insights?level=ad&fields=ad_id,spend,impressions&date_preset=maximum&filtering=[ad.id IN ...]`
    (blocos de 50). Usa o `graphRequest` normal (sem a guarda

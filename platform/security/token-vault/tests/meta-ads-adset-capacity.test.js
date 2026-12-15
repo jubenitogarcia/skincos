@@ -59,6 +59,16 @@ class CapacityStatement {
     if (sql.includes('FROM meta_ads_publish_jobs')) {
       return { results: [...db.jobs.values()].filter((job) => !values.includes(job.status)).map((job) => ({ ...job })) };
     }
+    if (sql.includes('FROM meta_ads_publish_operations')) {
+      // Só a consulta da capacidade: stage_batch COMPLETED do run.
+      assert.match(sql, /action = 'stage_batch' AND status = 'completed'/);
+      const [runId] = values;
+      return {
+        results: db.operations
+          .filter((row) => row.run_id === runId && row.action === 'stage_batch' && row.status === 'completed')
+          .map((row) => ({ ...row })),
+      };
+    }
     if (sql.includes('FROM meta_ads_publish_locks') && sql.includes("LIKE 'ad:%'")) {
       const [runId, now] = values;
       return {
@@ -977,9 +987,11 @@ test('a retry of the same operation after a partial failure reports earlier arch
   assert.equal(capped.calls.filter((call) => call.method === 'POST').length, 0);
 }));
 
-// Retomada depois do stage_batch: o run já criou (PAUSED) os anúncios dele no
-// conjunto; o stage vai fazer replay e não cria nada. As vagas pedidas já
-// estão ocupadas por eles e não podem virar arquivamento de anúncios antigos.
+// Retomada depois de um stage_batch COMPLETED: o run já criou (PAUSED) os
+// anúncios dele no conjunto; o stage vai fazer replay e não cria nada. As
+// vagas pedidas já estão ocupadas por eles e não podem virar arquivamento de
+// anúncios antigos. Se o stage_batch FALHOU, ele roda de novo do zero e cria
+// anúncios novos: aí os que sobraram não ocupam vaga pedida nenhuma.
 function resumeAfterStageFixture() {
   const own = [ad('600001', { ageDays: 0 }), ad('600002', { ageDays: 0 })];
   const old = ['610001', '610002', '610003', '610004'].map((id, index) => ad(id, { ageDays: 60 + index }));
@@ -992,12 +1004,32 @@ function addOwnRunCreates(db, ids, statuses = ['staged', 'staged']) {
     result_json: JSON.stringify({ ad_id: id, created_new: true }),
   }));
 }
+// Operação stage_batch do run no journal, com o resultado que o gateway grava
+// (`jobs` com ad_id/created_new/action/resource_key de cada anúncio).
+function addStageOperation(db, ids, status = 'completed', { runId = 'map_capacity' } = {}) {
+  db.operations.push({
+    id: `op-stage-${db.operations.length}`, run_id: runId, operation_key: `stage:${runId}`, request_hash: 'h',
+    action: 'stage_batch', status, attempt_count: 1, error_json: '{}', meta_trace_id: null, rate_usage_json: '{}',
+    result_json: status === 'completed'
+      ? JSON.stringify({
+        status: 'staged',
+        job_count: ids.length,
+        jobs: ids.map((id, index) => ({
+          operation_key: `ad:${runId}:G:${index}`, action: 'create_new', resource_key: `adset:${ADSET_ID}:name:own${index}`,
+          ad_id: id, created_new: true,
+        })),
+      })
+      : '{}',
+    created_at: '2026-12-15T10:00:00.000Z', updated_at: '2026-12-15T10:00:00.000Z',
+  });
+}
 
 test('resume after stage_batch: own-run live ads fill the requested slots and nothing old is archived', withClock(async () => {
   const db = new CapacityDb();
   const fixture = resumeAfterStageFixture();
-  // Qualquer status do job conta (staged, reconciliation_required com ad_id).
-  addOwnRunCreates(db, fixture.own.map((entry) => entry.id), ['staged', 'reconciliation_required']);
+  // Stage completed: os jobs staged do próprio run contam.
+  addOwnRunCreates(db, fixture.own.map((entry) => entry.id), ['staged', 'staged']);
+  addStageOperation(db, fixture.own.map((entry) => entry.id));
   // Job de OUTRO run com ad_id de um anúncio vivo não é descontado.
   db.addJob({
     operation_key: 'ad:map_other:G:0', run_id: 'map_other', action: 'create_new',
@@ -1022,6 +1054,7 @@ test('resume after stage_batch with one more create: archives only the missing s
   const db = new CapacityDb();
   const fixture = resumeAfterStageFixture();
   addOwnRunCreates(db, fixture.own.map((entry) => entry.id), ['active', 'active']);
+  addStageOperation(db, fixture.own.map((entry) => entry.id));
   // Os do próprio run, mesmo PAUSED e antigos, nunca são candidatos.
   for (const entry of fixture.own) Object.assign(meta0(fixture, entry.id), { created_time: graphTime(NOW - 90 * DAY), updated_time: graphTime(NOW - 90 * DAY) });
   const meta = new FakeMeta({ ads: fixture.ads });
@@ -1038,6 +1071,73 @@ test('resume after stage_batch with one more create: archives only the missing s
 }));
 
 function meta0(fixture, id) { return fixture.ads.find((entry) => entry.id === id); }
+
+test('resume after a FAILED stage_batch: leftover own-run ads (rolled_back, PAUSED) do not fill the slots', withClock(async () => {
+  // O stage_batch falhou no meio: compensateStaged pausou os create_new já
+  // feitos (jobs rolled_back), mas eles seguem vivos no conjunto. A operação
+  // stage ficou failed e a retomada roda o stage do zero, criando 2 anúncios
+  // novos; as 2 vagas precisam existir de verdade.
+  const db = new CapacityDb();
+  const fixture = resumeAfterStageFixture();
+  addOwnRunCreates(db, fixture.own.map((entry) => entry.id), ['rolled_back', 'rolled_back']);
+  addStageOperation(db, fixture.own.map((entry) => entry.id), 'failed');
+  const meta = new FakeMeta({ ads: fixture.ads });
+  const { status, body, calls } = await ensure({ required_free_slots: 2 }, { db, meta });
+  assert.equal(status, 200, JSON.stringify(body));
+  const result = body.operation.result;
+  assert.deepEqual(result.own_run_live_ads, []);
+  assert.equal(result.free_slots_needed, 2);
+  assert.equal(result.archive_needed, 2);
+  assert.equal(result.available_after, 2);
+  // Os do próprio run seguem fora dos candidatos; saem os 2 antigos mais velhos.
+  assert.equal(result.candidates.excluded_run_targets, 2);
+  assert.deepEqual(result.archived.map((entry) => entry.ad_id), ['610004', '610003']);
+  assert.deepEqual(calls.filter((call) => call.method === 'POST').map((call) => call.path), ['/v25.0/610004', '/v25.0/610003']);
+  for (const entry of fixture.own) assert.equal(meta.ads.get(entry.id).status, 'PAUSED');
+}));
+
+test('resume without any stage_batch operation: own-run jobs do not fill the slots', withClock(async () => {
+  const db = new CapacityDb();
+  const fixture = resumeAfterStageFixture();
+  addOwnRunCreates(db, fixture.own.map((entry) => entry.id), ['rolled_back', 'reconciliation_required']);
+  const meta = new FakeMeta({ ads: fixture.ads });
+  const { status, body } = await ensure({ required_free_slots: 2 }, { db, meta });
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.deepEqual(body.operation.result.own_run_live_ads, []);
+  assert.equal(body.operation.result.archive_needed, 2);
+  assert.equal(body.operation.result.candidates.excluded_run_targets, 2);
+}));
+
+test('resume after a completed stage_batch whose activate failed (jobs rolled_back) still fills the slots', withClock(async () => {
+  // activate_batch falhou depois de um stage completed: os jobs ficam
+  // rolled_back, mas a retomada faz replay do stage salvo e não cria nada.
+  const db = new CapacityDb();
+  const fixture = resumeAfterStageFixture();
+  addOwnRunCreates(db, fixture.own.map((entry) => entry.id), ['rolled_back', 'rolled_back']);
+  addStageOperation(db, fixture.own.map((entry) => entry.id));
+  const meta = new FakeMeta({ ads: fixture.ads });
+  const { status, body, calls } = await ensure({ required_free_slots: 2 }, { db, meta });
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.deepEqual(body.operation.result.own_run_live_ads, ['600001', '600002']);
+  assert.equal(body.operation.result.archive_needed, 0);
+  assert.equal(calls.filter((call) => call.method === 'POST').length, 0);
+}));
+
+test('a completed stage_batch only discounts its own created_new ads of this adset that the journal also lists', withClock(async () => {
+  const db = new CapacityDb();
+  const fixture = resumeAfterStageFixture();
+  // Só 600001 tem job create_new do run; 600002 aparece no stage completed,
+  // mas sem job do run neste conjunto não é descontado. O stage de OUTRO run
+  // com 610001 também não conta.
+  addOwnRunCreates(db, ['600001']);
+  addStageOperation(db, ['600001', '600002']);
+  addStageOperation(db, ['610001'], 'completed', { runId: 'map_other' });
+  const meta = new FakeMeta({ ads: fixture.ads });
+  const { status, body } = await ensure({ required_free_slots: 2 }, { db, meta });
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.deepEqual(body.operation.result.own_run_live_ads, ['600001']);
+  assert.equal(body.operation.result.archive_needed, 1);
+}));
 
 test('a Meta 4xx refusal of the archive POST is a known failure: job failed, run keeps going', withClock(async () => {
   const meta = new FakeMeta(policyFixture());
